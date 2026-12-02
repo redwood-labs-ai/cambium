@@ -53,9 +53,15 @@ function branch(id: string, agent: string): any {
   return { id, agent, method: 'review' };
 }
 
-/** ctx stub — prewarmFanOut only touches generateText + contractsMod. */
-function makeCtx(generateText: any): any {
-  return { generateText, contractsMod: {} };
+/** ctx stub — prewarmFanOut touches generateText, contractsMod and, for an
+ *  agentic branch, generateWithTools + toolDefsFor. */
+const READ_FILE_DEF = {
+  type: 'function',
+  function: { name: 'read_file', description: 'Read a file.', parameters: { type: 'object', properties: {} } },
+};
+function makeCtx(generateText: any, generateWithTools: any = vi.fn(async () => ({ message: { content: '' } }))): any {
+  const toolDefsFor = vi.fn(async (allowlist: string[]) => (allowlist.includes('read_file') ? [READ_FILE_DEF] : []));
+  return { generateText, generateWithTools, toolDefsFor, contractsMod: {} };
 }
 
 // Five reviewers across two tiers, all sharing the cacheable surface.
@@ -161,58 +167,88 @@ describe('prewarmFanOut', () => {
     expect(gen).toHaveBeenCalledTimes(1);
   });
 
-  it('agentic branch is excluded from warming (#228, DEC-005)', async () => {
+  it('agentic branches are warmed through the tools path, not generateText', async () => {
     const gen = vi.fn(async () => ({ text: '{}' }));
-    // Three plain reviewers sharing a prefix, plus one `mode: agentic`
-    // branch with a system of its own — so without the exclusion it forms
-    // a second group and buys a second warm-up call. The real agentic call
-    // sends a tools array and prewarm's generateText does not, so the entry
-    // that second call writes is unreadable by the branch that paid for it.
+    const genWithTools = vi.fn(async () => ({ message: { content: '' } }));
+    // Three agentic reviewers sharing one surface and one tool list: the
+    // shape of a fan-out whose branches list the critic's read tools.
+    const agentic = () => reviewerIr('anthropic:claude-opus-4-6', {
+      mode: 'agentic',
+      effort: 'high',
+      policies: { grounding: { source: 'raw_diff' }, tools_allowed: ['read_file'] },
+    });
+    const memo = new Map([['A::review', agentic()], ['B::review', agentic()], ['C::review', agentic()]]);
+    const summary = await prewarmFanOut(
+      [branch('a', 'A'), branch('b', 'B'), branch('c', 'C')],
+      memo,
+      PASS_CONTEXT,
+      makeCtx(gen, genWithTools),
+    );
+
+    expect(summary).toEqual({ groups: 1, fired: 1, failed: 0, tokens: 0 });
+    expect(gen).not.toHaveBeenCalled();
+    expect(genWithTools).toHaveBeenCalledTimes(1);
+    const opts: any = (genWithTools.mock.calls[0] as any)[0];
+    expect(opts.tools).toEqual([READ_FILE_DEF]);
+    expect(opts.toolChoice).toBe('none');
+    expect(opts.effort).toBe('high');
+    expect(opts.max_tokens).toBe(16);
+
+    // Byte-identity with what handleAgenticGenerate builds for the branch.
+    const mergedIr = { ...agentic(), context: { ...PASS_CONTEXT } };
+    const docInput = await extractDocuments(mergedIr);
+    const expectedSystem = buildGenSystem(mergedIr, SCHEMA, { agentic: true });
+    const { cacheablePrefix: expectedPrefix } = buildCacheablePrefix(mergedIr, SCHEMA, docInput, {
+      requireGrounding: false,
+      includeOutputTemplate: false,
+    });
+    expect(opts.messages[0]).toEqual({ role: 'system', content: expectedSystem });
+    expect(opts.cachedPrefix).toBe(expectedPrefix);
+    expect(opts.cachedPrefix).not.toContain('OUTPUT_JSON_TEMPLATE');
+  });
+
+  it('a plain branch and agentic branches never share a warm-up', async () => {
+    const gen = vi.fn(async () => ({ text: '{}' }));
+    const genWithTools = vi.fn(async () => ({ message: { content: '' } }));
+    // Same model and surface, but the agentic system text and prefix differ
+    // from the plain ones, and only the agentic request opens with tools.
+    // So they are two groups, each warmed through its own path.
     const memo = new Map([
       ['A::review', reviewerIr('anthropic:claude-opus-4-6')],
       ['B::review', reviewerIr('anthropic:claude-opus-4-6')],
-      ['C::review', reviewerIr('anthropic:claude-opus-4-6')],
-      ['D::review', reviewerIr('anthropic:claude-opus-4-6', {
-        mode: 'agentic',
-        system: 'You are an agentic reviewer.',
-      })],
+      ['C::review', reviewerIr('anthropic:claude-opus-4-6', { mode: 'agentic' })],
+      ['D::review', reviewerIr('anthropic:claude-opus-4-6', { mode: 'agentic' })],
     ]);
     const summary = await prewarmFanOut(
       [branch('a', 'A'), branch('b', 'B'), branch('c', 'C'), branch('d', 'D')],
       memo,
       PASS_CONTEXT,
-      makeCtx(gen),
+      makeCtx(gen, genWithTools),
     );
-    // One group, one call. Pre-#228 this was two groups and two calls.
-    expect(summary).toEqual({ groups: 1, fired: 1, failed: 0, tokens: 0 });
+    expect(summary).toEqual({ groups: 2, fired: 2, failed: 0, tokens: 0 });
     expect(gen).toHaveBeenCalledTimes(1);
+    expect(genWithTools).toHaveBeenCalledTimes(1);
   });
 
-  it('an agentic branch is not counted as evidence of a shared prefix (RED-183 invariant)', async () => {
-    const gen = vi.fn(async () => ({ text: '{}' }));
-    // One non-agentic branch and two agentic ones sharing its surface. If
-    // the agentic branches were excluded AFTER `eligible++`, eligible would
-    // be 3 against 1 group and the fan-out would fire a warm-up exactly one
-    // branch can read. Excluded before, groups(1) >= eligible(1) → skipped.
+  it('agentic branches with different tool lists are different groups', async () => {
+    const genWithTools = vi.fn(async () => ({ message: { content: '' } }));
+    // The tools block opens the prefix, so it is part of the group key.
+    const withTools = (tools: string[]) => reviewerIr('anthropic:claude-opus-4-6', {
+      mode: 'agentic',
+      policies: { grounding: { source: 'raw_diff' }, tools_allowed: tools },
+    });
     const memo = new Map([
-      ['A::review', reviewerIr('anthropic:claude-opus-4-6')],
-      ['B::review', reviewerIr('anthropic:claude-opus-4-6', { mode: 'agentic' })],
-      ['C::review', reviewerIr('anthropic:claude-opus-4-6', { mode: 'agentic' })],
+      ['A::review', withTools(['read_file'])],
+      ['B::review', withTools([])],
     ]);
     const summary = await prewarmFanOut(
-      [branch('a', 'A'), branch('b', 'B'), branch('c', 'C')],
+      [branch('a', 'A'), branch('b', 'B')],
       memo,
       PASS_CONTEXT,
-      makeCtx(gen),
+      makeCtx(vi.fn(), genWithTools),
     );
-    expect(summary).toEqual({
-      groups: 1,
-      fired: 0,
-      failed: 0,
-      tokens: 0,
-      skipped: 'no-shared-prefix',
-    });
-    expect(gen).not.toHaveBeenCalled();
+    expect(summary).toMatchObject({ groups: 2, fired: 0, skipped: 'no-shared-prefix' });
+    expect(genWithTools).not.toHaveBeenCalled();
   });
 
   it('no shared prefix → nothing warmed, reason recorded (RED-183)', async () => {
@@ -310,6 +346,17 @@ describe('prewarmFanOut', () => {
     const summary = await prewarmFanOut(FIVE_BRANCHES, fiveBranchMemo(), PASS_CONTEXT, makeCtx(gen));
     // 2 tiers × 34k each.
     expect(summary.tokens).toBe(68_000);
+  });
+
+  it('records each warm-up\'s model and usage, cache writes included', async () => {
+    const usage = { total_tokens: 34_000, cache_creation_input_tokens: 33_900, cache_read_input_tokens: 0 };
+    const gen = vi.fn(async (opts: any) => ({ text: '{}', usage, modelUsed: opts.model }));
+    const summary = await prewarmFanOut(FIVE_BRANCHES, fiveBranchMemo(), PASS_CONTEXT, makeCtx(gen));
+    expect(summary.calls?.map((c) => c.model).sort()).toEqual([
+      'anthropic:claude-opus-4-6',
+      'anthropic:claude-sonnet-4-6',
+    ]);
+    for (const call of summary.calls ?? []) expect(call.usage).toEqual(usage);
   });
 
   it('passes fallbacks through so a warm-up survives a transient primary failure', async () => {

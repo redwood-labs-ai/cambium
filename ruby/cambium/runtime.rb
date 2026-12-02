@@ -488,11 +488,19 @@ module Cambium
         per_run_str = per_run.transform_keys(&:to_s)
         unknown = per_run_str.keys - allowed_run_metrics
         raise ArgumentError, "unsupported budget metric(s) for per_run: #{unknown.join(', ')}" unless unknown.empty?
-        %w[max_calls max_tokens].each do |int_metric|
-          next unless per_run_str.key?(int_metric)
-          val = per_run_str[int_metric]
+        if per_run_str.key?('max_tokens')
+          val = per_run_str['max_tokens']
           unless val.is_a?(Integer) && val > 0
-            raise ArgumentError, "budget per_run #{int_metric}: must be a positive Integer, got #{val.inspect}"
+            raise ArgumentError, "budget per_run max_tokens: must be a positive Integer, got #{val.inspect}"
+          end
+        end
+        # max_calls: 0 is allowed. The gen lists its tools (so its request
+        # shares a prompt-cache prefix with gens that call them) and answers
+        # in one turn without calling any.
+        if per_run_str.key?('max_calls')
+          val = per_run_str['max_calls']
+          unless val.is_a?(Integer) && val >= 0
+            raise ArgumentError, "budget per_run max_calls: must be a non-negative Integer, got #{val.inspect}"
           end
         end
         if per_run_str.key?('max_duration')
@@ -1715,7 +1723,8 @@ module Cambium
       #   budget :research_defaults
       #
       # Slots: per_tool, per_run. Same per-slot mixing rule as `security`.
-      # per_run metrics: max_calls (positive integer), max_tokens (positive integer),
+      # per_run metrics: max_calls (non-negative integer; 0 lists the tools but allows
+      # no call), max_tokens (positive integer),
       # max_duration ("Ns"/"Nm"/"Nh"). per_tool metrics: max_calls only.
       def budget(*args, **opts)
         if args.length > 1
