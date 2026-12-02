@@ -82,6 +82,10 @@ export type AnthropicMessagesRequestOpts = {
    *  `<prefix>\n\n<user content>` instead. Cache-disabled callers never
    *  reach this — the runner concatenates upstream. */
   cacheUserPrefix?: string;
+  /** `'none'` sends `tool_choice: {type: 'none'}` with the tools, so the
+   *  tools block stays in the cached prefix on a turn that may not call a
+   *  tool. Ignored when no tools are sent. */
+  toolChoice?: 'none';
 };
 
 // Cache-floor threshold for the user-prompt prefix. Anthropic's minimum
@@ -368,6 +372,12 @@ export function buildAnthropicMessagesRequest(
 
   if (translatedTools) {
     body.tools = translatedTools;
+    // A tool_choice change keeps the tools, system and messages cache on
+    // Claude Opus 5.5 (measured 2026-12-01: a `none` request and an `auto`
+    // request with the same prefix read each other's 23k cached tokens).
+    // Dropping the tools instead changes the first block of the prefix and
+    // misses every level of the cache.
+    if (opts.toolChoice === 'none') body.tool_choice = { type: 'none' };
   }
 
   // DEC-004 (#228): the automatic cache breakpoint. Anthropic applies it to

@@ -6,7 +6,19 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-_Nothing yet._
+### Changed
+
+- **A turn that may not call a tool keeps its tools listed, so it reads the prompt cache.** A forced-final agentic turn used to send `tools: []`. Anthropic builds the cache `tools` → `system` → `messages`, so the missing tools block changed the first block of the prefix and the turn re-wrote the whole cached prompt (system text and document) at the 1.25× write price. The turn now sends the same tools with `tool_choice: {type: "none"}`, which forbids a call. On Claude Opus 5.5 a `tool_choice` change keeps every cache level: a `none` request and an `auto` request with the same prefix read each other's cache in full (23,386 of 23,386 tokens, measured 2026-12-01). Anthropic's caching docs list `tool_choice` as a messages-cache invalidator. On a model that behaves that way, the turn still keeps the tools and system levels, so it is never worse than the old `tools: []` turn, which kept none. Providers without the new `supportsToolChoiceNone` flag (oMLX, Ollama, custom ones) get `tools: []` as before. See `COMPATIBILITY.md` § Behavior register.
+- **Fan-out prewarm warms agentic branches.** #228 skipped them, because the warm-up went through `generateText`, which sends no tools, so it could not write an entry an agentic call reads. An agentic branch now warms through the tools path, with its own tool definitions, the agentic system text and prefix, and `tool_choice: none`. The tools block is part of the warm-up group key.
+- **The agentic system text allows a run that may not call a tool.** Its tools line now reads "You have access to tools. Call them as needed to complete the task, unless this request says that no tool call will run." A zero-budget gen and a gen that may call its tools must send the same system text to share a cache entry, and the old line told the zero-budget gen to call tools that it may not call. The changed bytes make every agentic gen write its cache entry one more time after the upgrade.
+
+### Added
+
+- **`budget per_run: { max_calls: 0 }`.** A gen with a run budget of 0 tool calls lists its tools and answers in one turn without calling any. With the two changes above, a fan-out of such gens and an agentic step after it that does call the same tools (a critic that checks the fan-out's findings) share one cached prompt: same tools, same system text, same prefix. Before, the step after the fan-out could not read the fan-out's cache at all and wrote the whole document again. `max_tokens` and the per-tool `max_calls` still require a positive integer.
+- **`CambiumProvider.supportsToolChoiceNone`** and **`GenerateWithToolsOpts.toolChoice`** (provider-author contract, additive). `anthropicCompatible` sets the flag.
+- **A gen with a tool budget of 0 is told so.** Its tools stay in the request for the shared cache prefix, so the runner adds one sentence after the cache breakpoint (`NO_TOOL_CALLS_NOTE`): no tool call will run, and the gen must work from the material in the prompt. The cached prefix is unchanged.
+- **`model_used` on `AgenticFinal` and agentic `ReaskForJson` trace rows** (additive trace fields). Both carry `usage`, and a cost reader needs the model to price it. A one-turn loop has no `AgenticTurn` row to take the model from, so its whole spend went unpriced.
+- **`meta.prewarm.calls`** on `PipelineFanOut` (additive trace field): each completed warm-up's `{ model, usage }`, cache writes included. Before, the trace kept only `tokens` (input plus output, no cache tiers), so a cost reader had to infer the warm-up's cache write.
 
 ## [0.14.1] — 2026-10-02
 

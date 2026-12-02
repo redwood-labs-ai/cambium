@@ -89,14 +89,14 @@ describe('buildGenSystem — non-agentic output is frozen (C-1)', () => {
 });
 
 describe('buildGenSystem — agentic output matches the pre-#228 hand-rolled text', () => {
-  it('ungrounded agentic gen: byte-identical to step-handlers.ts:912-937 as it stood', () => {
+  it('ungrounded agentic gen: the pre-#228 text, with the zero-budget clause on the tools line', () => {
     const ir = { system: 'You are a research agent.', policies: {} };
     expect(buildGenSystem(ir, SCHEMA, { agentic: true })).toBe([
       'You are a research agent.',
       '',
       SCHEMA_BLOCK,
       '',
-      'You have access to tools. Call them as needed to complete the task.',
+      'You have access to tools. Call them as needed to complete the task, unless this request says that no tool call will run.',
       'When you are done, respond with the final JSON output matching the schema above.',
       'OUTPUT RULES:',
       '- Final output MUST be JSON only. No markdown. No code fences. No reasoning.',
@@ -114,7 +114,7 @@ describe('buildGenSystem — agentic output matches the pre-#228 hand-rolled tex
       '',
       SCHEMA_BLOCK,
       '',
-      'You have access to tools. Call them as needed to complete the task.',
+      'You have access to tools. Call them as needed to complete the task, unless this request says that no tool call will run.',
       'When you are done, respond with the final JSON output matching the schema above.',
       'OUTPUT RULES:',
       '- Final output MUST be JSON only. No markdown. No code fences. No reasoning.',

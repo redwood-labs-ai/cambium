@@ -313,6 +313,8 @@ export function anthropicCompatible(config: AnthropicCompatibleConfig): CambiumP
     // is off the runner flattens upstream so this provider sees a single
     // string — keep the flag honest with that.
     supportsPromptCacheControl: config.cache !== false,
+    // The Messages API takes `tool_choice: {type: 'none'}` alongside `tools`.
+    supportsToolChoiceNone: true,
     fetchFailureHint: config.fetchFailureHint,
 
     async generateText(opts: GenerateTextOpts): Promise<GenerateResult> {
@@ -365,6 +367,7 @@ export function anthropicCompatible(config: AnthropicCompatibleConfig): CambiumP
         cache: config.cache,
         documents: opts.documents ?? [],
         cacheUserPrefix: opts.cachedPrefix,
+        toolChoice: opts.toolChoice,
       });
       const target = url();
       const h = headers();

@@ -460,6 +460,8 @@ export function makeGenerateWithTools(providerRegistry: ProviderRegistry, traceS
   // #228: cacheable head of the first user message. Same gate + flatten as
   // generateText — see foldCachedPrefixIntoMessages above.
   cachedPrefix?: string;
+  // A turn that may not call a tool. See GenerateWithToolsOpts.toolChoice.
+  toolChoice?: 'none';
 }): Promise<GenerateWithToolsResult & { modelUsed?: string }> {
   const documents = opts.documents ?? [];
 
@@ -550,11 +552,18 @@ export function makeGenerateWithTools(providerRegistry: ProviderRegistry, traceS
       ? opts.messages
       : foldCachedPrefixIntoMessages(opts.messages, rawPrefix);
 
+    // A turn that may not call a tool keeps its tools listed only where the
+    // provider can forbid the call. Everywhere else it sends no tools, which
+    // is what every such turn sent before `toolChoice` existed.
+    const keepToolsListed = opts.toolChoice === 'none' && provider.supportsToolChoiceNone === true;
+    const toolsForCall = opts.toolChoice === 'none' && !keepToolsListed ? [] : opts.tools;
+
     try {
       const result = await provider.generateWithTools({
         model: name,
         messages: messagesForCall,
-        tools: opts.tools,
+        tools: toolsForCall,
+        ...(keepToolsListed ? { toolChoice: 'none' as const } : {}),
         max_tokens: opts.max_tokens,
         temperature: opts.temperature,
         // #299: see the generateText forward above for the byte-identity

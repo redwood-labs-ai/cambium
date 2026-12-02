@@ -16,6 +16,17 @@ Control the execution strategy for `generate` blocks.
 - Every tool call MUST be logged in the trace with typed I/O and timing.
 - The loop MUST terminate when the model produces content without tool calls (final output).
 - The loop MUST be capped by `constrain :budget, max_tool_calls: N` (default: 20).
+  A per-run budget of `0` (`budget per_run: { max_calls: 0 }`) is allowed: the gen
+  lists its tools but answers in one forced-final turn without calling any, and the
+  runner tells it so after the cache breakpoint (`NO_TOOL_CALLS_NOTE`). Use it
+  when a gen must share a prompt-cache prefix with a gen that does call the same
+  tools (a fan-out of reviewers ahead of an agentic critic step).
+- A turn that may not call a tool (a forced-final turn, or every turn of a gen with
+  a budget of 0) MUST keep its tools listed and forbid the call with
+  `tool_choice: none` on a provider that sets `supportsToolChoiceNone`
+  (`anthropicCompatible` does). Dropping the tools would change the first block of
+  the cache prefix and re-write the whole cached prompt. A provider without the
+  flag gets `tools: []` on that turn, unchanged from before.
 - The loop MUST NOT re-execute an exact-duplicate tool call (same tool name + same
   arguments) that already returned this run (RED-184). The re-dispatch is skipped and
   the model is handed a `duplicate: true` result telling it the call already ran;
@@ -43,10 +54,11 @@ Control the execution strategy for `generate` blocks.
   `tools[last]`, and the prefix. Anthropic's ceiling is four, the automatic
   breakpoint consumes one, and a fifth explicit marker is an HTTP 400 on every
   turn. See [[N - Model Identifiers]] § Anthropic prompt caching.
-- A fan-out MUST NOT prewarm an agentic branch (#228). Prewarm fires through the
-  single-turn path, which sends no tools; Anthropic builds cache prefixes
-  `tools` → `system` → `messages`, so a tools-less warm-up diverges at the first
-  level and writes an entry the branch can never read.
+- A fan-out prewarms an agentic branch through the tools path: the same tool
+  definitions, the agentic system text and the agentic prefix, with
+  `tool_choice: none`. (#228 excluded agentic branches, because the warm-up then
+  went through the single-turn path, which sends no tools, and Anthropic builds
+  cache prefixes `tools` → `system` → `messages`.)
 
 ## Example
 
@@ -411,6 +423,6 @@ additive `meta` keys:
 - [[P - returns]] — the Hash `enum:` form and the compiler-added `_decision` schema property (`mode :decision` only)
 - [[N - Agentic Transactions]]
 - [[N - Model Identifiers]] — Anthropic prompt caching, agentic breakpoint allocation; the `typesafe` (Jev) provider row and the `decide` custom-provider extension point
-- [[N - Orchestration Layer]] — fan-out cache prewarm (and why it skips agentic branches)
+- [[N - Orchestration Layer]] — fan-out cache prewarm (agentic branches warm through the tools path)
 - [[C - Trace (observability)]]
 - [[C - IR (Intermediate Representation)]] — `mode: "decision"` and the `decision` IR field

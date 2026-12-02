@@ -274,8 +274,12 @@ export function buildGenSystem(ir: any, schema: any, opts?: { agentic?: boolean 
   ];
 
   if (agentic) {
+    // One sentence for every tool budget: a fan-out branch with a budget of 0
+    // and a critic that may call its tools must send the same system text to
+    // share one cache entry. NO_TOOL_CALLS_NOTE, in the uncached tail, is the
+    // request that says no tool call will run.
     systemParts.push(
-      'You have access to tools. Call them as needed to complete the task.',
+      'You have access to tools. Call them as needed to complete the task, unless this request says that no tool call will run.',
       'When you are done, respond with the final JSON output matching the schema above.',
     );
   }
@@ -1440,7 +1444,16 @@ export type GenerateWithToolsFn = (opts: {
    *  first user message upstream, using the same
    *  `supportsPromptCacheControl` gate generateText uses. */
   cachedPrefix?: string;
+  /** `'none'`: a turn that may not call a tool. The runner keeps `tools`
+   *  listed where the provider can forbid the call, and sends `[]` where it
+   *  cannot. See GenerateWithToolsOpts.toolChoice. */
+  toolChoice?: 'none';
 }) => Promise<{ message: { content: string | null; tool_calls?: ToolCallMsg[] }; usage?: TokenUsage }>;
+
+/** The instruction a gen with a tool budget of 0 gets after its prompt. */
+export const NO_TOOL_CALLS_NOTE =
+  'No tool calls are available in this run. The tools in this request are listed for reference only, ' +
+  'and a tool call will not run. Work only from the material in this prompt, and answer with the final JSON now.';
 
 export async function handleAgenticGenerate(
   step: any,
@@ -1485,7 +1498,12 @@ export async function handleAgenticGenerate(
   // spliced on the same way (AUD-182-003 filter-join included), for the same
   // reason. See the notes there.
   const instruction = step.prompt ?? '';
-  const promptText = [instruction, excludedTail].filter(Boolean).join('\n\n');
+  // A gen with a tool budget of 0 sees its tools in the request (they keep
+  // the cache prefix shared) but may not call one. Say so plainly, in the
+  // uncached tail, so the model works from what it has instead of hedging
+  // about what it would look up. The cached prefix is unchanged.
+  const noToolsNote = maxToolCalls === 0 && toolsOpenAI.length > 0 ? NO_TOOL_CALLS_NOTE : '';
+  const promptText = [instruction, excludedTail, noToolsNote].filter(Boolean).join('\n\n');
 
   // Legacy single-string layout, byte-for-byte what the runner folds back
   // for providers that can't mark a breakpoint. Used directly when the
@@ -1531,10 +1549,16 @@ export async function handleAgenticGenerate(
   for (let turn = 0; turn < turnLimit; turn++) {
     const turnStarted = Date.now();
 
-    // On the last allowed turn (or after a budget violation), omit tools to
-    // force the model to produce content from what it already has.
+    // On the last allowed turn (or after a budget violation), forbid tool
+    // calls to force the model to produce content from what it already has.
+    // The tools stay listed with `toolChoice: 'none'` rather than dropped:
+    // the tools block opens the prompt-cache prefix, so dropping it made a
+    // forced-final turn re-write the whole cached prompt. A gen with
+    // `max_calls: 0` is forced-final on its first turn, so it answers in one
+    // turn while sending the same prefix as a gen that may call its tools.
+    // The runner falls back to `tools: []` for a provider that cannot take
+    // `toolChoice` (oMLX, Ollama), which is the request those turns sent before.
     const forceFinal = totalToolCalls >= maxToolCalls || budgetExhausted;
-    const toolsForTurn = forceFinal ? [] : toolsOpenAI;
     if (forceFinal && totalToolCalls > 0) {
       const reason = budgetExhausted ? 'budget exhausted' : 'tool call limit reached';
       log(`⟳ Turn ${turn + 1}: forcing final output (${reason})`);
@@ -1563,7 +1587,8 @@ export async function handleAgenticGenerate(
     const response = await generateWithTools({
       model: ir.model.id,
       messages,
-      tools: toolsForTurn,
+      tools: toolsOpenAI,
+      ...(forceFinal ? { toolChoice: 'none' as const } : {}),
       max_tokens: Number(ir.model.max_tokens ?? 1200),
       temperature: ir.model.temperature,
       effort: ir.effort,
@@ -1769,6 +1794,7 @@ export async function handleAgenticGenerate(
           reason: 'no_json',
           raw_preview: finalRaw.slice(0, 200),
           usage: response.usage,
+          model_used: (response as any).modelUsed ?? ir.model.id,
         },
       });
       messages.push({ role: 'assistant', content: finalRaw });
@@ -1790,6 +1816,10 @@ export async function handleAgenticGenerate(
         total_tool_calls: totalToolCalls,
         raw_preview: finalRaw.slice(0, 400),
         usage: response.usage,
+        // Every step that carries `usage` names the model that spent it, so a
+        // cost reader can price it. A one-turn loop (a gen with a tool budget
+        // of 0) has no AgenticTurn before this step to borrow the model from.
+        model_used: (response as any).modelUsed ?? ir.model.id,
         ...(finalCeiling ? { output_ceiling: finalCeiling } : {}),
       },
     });

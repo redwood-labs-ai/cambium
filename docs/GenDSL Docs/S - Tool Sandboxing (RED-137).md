@@ -88,7 +88,8 @@ Budget state lives on the run context, not global. Counters per
 
 - `calls` — incremented before dispatch.
 
-Per-run limits (`per_run:`): `max_calls` (total tool invocations), `max_tokens`
+Per-run limits (`per_run:`): `max_calls` (total tool invocations; `0` lists the
+tools but allows no call, see [[P - mode]]), `max_tokens`
 (total prompt + completion tokens), `max_duration` (wall-clock elapsed time,
 e.g. `"5m"`). See [[P - Policy Packs (RED-214)]] for the full shape and enforcement notes.
 

@@ -51,7 +51,7 @@ The `per_run:` hash accepts:
 
 | Key | Type | Description |
 |---|---|---|
-| `max_calls` | positive integer | Maximum total tool invocations for this run. |
+| `max_calls` | non-negative integer | Maximum total tool invocations for this run. `0` lists the gen's tools but allows no call: the gen answers in one turn and shares a cache prefix with gens that call the same tools (see [[P - mode]]). |
 | `max_tokens` | positive integer | Maximum total tokens (prompt + completion) for this run. |
 | `max_duration` | `"Ns"` / `"Nm"` / `"Nh"` | Maximum wall-clock elapsed time (e.g. `"5m"`, `"30s"`, `"1h"`). |
 

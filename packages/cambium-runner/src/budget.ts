@@ -224,6 +224,20 @@ function parseDurationMs(val: unknown, context: string): number {
 /** Assert that a count field is a positive integer (NaN, ≤0, or non-integer are rejected).
  * `val` is only validated when it is not null/undefined — absent fields pass through.
  */
+/** Like assertPositiveInt, but 0 is allowed. Only `per_run.max_calls` takes
+ * it: a gen with a run budget of 0 tool calls lists its tools (so its request
+ * shares a prompt-cache prefix with gens that call them) and answers in one
+ * forced-final turn without calling any. */
+function assertNonNegativeInt(val: unknown, fieldName: string): number {
+  const n = Number(val);
+  if (!Number.isInteger(n) || n < 0) {
+    throw new Error(
+      `[cambium] invalid budget ${fieldName} ${JSON.stringify(val)}: expected a non-negative integer`,
+    );
+  }
+  return n;
+}
+
 function assertPositiveInt(val: unknown, fieldName: string): number {
   const n = Number(val);
   if (!Number.isInteger(n) || n <= 0) {
@@ -281,7 +295,7 @@ export function parseBudget(policies: any): Budget {
       ? assertPositiveInt(perRun.max_tokens, 'per_run.max_tokens')
       : (legacy.max_tokens != null ? assertPositiveInt(legacy.max_tokens, 'max_tokens') : undefined),
     max_tool_calls: perRun.max_calls != null
-      ? assertPositiveInt(perRun.max_calls, 'per_run.max_calls')
+      ? assertNonNegativeInt(perRun.max_calls, 'per_run.max_calls')
       : perRun.max_tool_calls != null
         ? assertPositiveInt(perRun.max_tool_calls, 'per_run.max_tool_calls')
         : (legacy.max_tool_calls != null ? assertPositiveInt(legacy.max_tool_calls, 'max_tool_calls') : undefined),
