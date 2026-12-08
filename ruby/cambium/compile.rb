@@ -297,12 +297,46 @@ if defs[:effort]
     raise Cambium::CompileError,
           "effort: '#{defs[:effort]}' is not valid. Must be one of: low, medium, high, xhigh, max."
   end
+  # #317: omlx (OpenAI-compatible) forwards `effort` as `reasoning_effort`
+  # (factories.ts; xhigh/max clamp to high at the wire). Both provider
+  # families honor the control; anything else still refuses — there the
+  # effort value could never apply at all, so it's a pure mistake.
   primary_id = defs[:model]
-  unless primary_id&.start_with?('anthropic:')
+  unless primary_id&.start_with?('anthropic:', 'omlx:')
     raise Cambium::CompileError,
-          "effort: '#{defs[:effort]}' can only be used with an Anthropic model (model id prefix 'anthropic:'). " \
-          "Got '#{primary_id}' — effort is an Anthropic-only steering control."
+          "effort: '#{defs[:effort]}' can only be used with an Anthropic or omlx model " \
+          "(model id prefixes 'anthropic:', 'omlx:'). " \
+          "Got '#{primary_id}' — effort is not a steering control on that provider."
   end
+
+  # #301: a mixed fallback chain is legal even when a leg can't honor
+  # `effort` (RED-421 exists for exactly that degrade) — but the loss must
+  # be named. anthropic: and omlx: both honor the control (#317); any other
+  # leg runs at that provider's default if the chain falls through to it.
+  # Warn, don't error: refusing would force the operator to drop either the
+  # effort or the fallback, both worse than being told the trade. stderr
+  # only — the IR JSON goes to stdout and stays clean.
+  if defs[:effort] && defs[:model_fallbacks]
+    defs[:model_fallbacks].each_with_index do |id, i|
+      next if id.start_with?('anthropic:', 'omlx:')
+      warn "effort: '#{defs[:effort]}' applies to '#{defs[:model]}' but not to fallback[#{i}] '#{id}' " \
+           "— effort is honored on 'anthropic:' and 'omlx:' only. If the chain falls through, " \
+           "this gen runs at that provider's default."
+    end
+  end
+end
+
+# #274 DEC-009: `grounded_in_tools` grounds a gen in the tool results its own
+# agentic run produced. A positive guard rather than an entry in the decision
+# refusal table below: it states the requirement once and covers standard,
+# retro and decision in one rule, with a message that says what to do.
+if defs[:tool_grounding] && defs[:mode] != 'agentic'
+  mode_desc = defs[:mode] ? "`mode #{defs[:mode]}`" : 'no `mode` declared'
+  raise Cambium::CompileError,
+        "grounded_in_tools requires `mode :agentic`, but this gen has #{mode_desc}. " \
+        'The check verifies output values against the tool results the agentic loop ' \
+        'dispatched, and there are none in any other mode. ' \
+        "See 'docs/GenDSL Docs/P - grounded_in.md' (Tool-result grounding)." 
 end
 
 # #275 DEC-012: mode :decision is a closed declaration surface — every
@@ -751,9 +785,9 @@ return_schema_ref =
   if defs[:returnSchemaInline]
     inline = defs[:returnSchemaInline].dup
     inline['$id'] = "#{klass.name}Output"
-    { 'returnSchema' => inline }
+    { returnSchema: inline }
   else
-    { 'returnSchemaId' => defs[:returnSchema] }
+    { returnSchemaId: defs[:returnSchema] }
   end
 
 # Build an IR per compiled method. Per-class state (model, system,
@@ -765,7 +799,9 @@ build_ir = lambda do |method_name, steps|
     'entry' => {
       'class' => klass.name,
       'method' => method_name,
-      'source' => file
+      # #296: workspace-relative when the gen is under the compile cwd,
+      # so a shipped .ir.json carries no build-machine absolute path.
+      'source' => Cambium.portable_entry_source(file)
     },
     'model' => {
       'id' => defs[:model],
@@ -781,7 +817,7 @@ build_ir = lambda do |method_name, steps|
     # RED-176: omitted entirely when the workspace declares no repair slot,
     # so a workspace that never adopts this keeps compiling to the bytes it
     # did before — same reason `model.fallbacks` and `effort` are omitted.
-    **(repair_slot ? { 'repairModel' => repair_slot } : {}),
+    **(repair_slot ? { repairModel: repair_slot } : {}),
     'system' => system_prompt,
     # #196: machine-readable gen description, distinct from the JSON-Schema
     # `description` nested under `returnSchema/properties/*` (per-field docs).
@@ -789,14 +825,14 @@ build_ir = lambda do |method_name, steps|
     # omitted-when-unused rule as `effort` and `model.fallbacks` above, so
     # every existing gen compiles to the bytes it did before this primitive
     # existed.
-    **(defs[:description] ? { 'description' => defs[:description] } : {}),
+    **(defs[:description] ? { description: defs[:description] } : {}),
     'mode' => defs[:mode],
     # #275 DEC-005: the derived Jev-shaped question set. Omitted (not
     # null) on every gen that never declares `mode :decision` — same
     # omitted-when-unused rule as `effort` and `model.fallbacks` below,
     # so an existing gen compiles to the bytes it did before this
     # primitive existed.
-    **(defs[:decision] ? { 'decision' => defs[:decision] } : {}),
+    **(defs[:decision] ? { decision: defs[:decision] } : {}),
     # RED-325: effort is a per-gen steering control for models that dropped
     # sampling params. Passed through the IR as-is; the runner validates
     # it against the provider's actual API surface at runtime.
@@ -807,19 +843,23 @@ build_ir = lambda do |method_name, steps|
     # not diff every downstream golden snapshot. Splatted rather than
     # `.compact`ed because this is the top-level hash, which carries
     # meaningful nulls elsewhere (`returnSchemaId`, `reads_trace_of`).
-    **(defs[:effort] ? { 'effort' => defs[:effort] } : {}),
+    **(defs[:effort] ? { effort: defs[:effort] } : {}),
     # #182: context keys the author declared must not contribute to the
     # cacheable prompt prefix. Absent (not `[]`, not null) when the gen
     # declares none — same omitted-when-unused rule as `effort` and
     # `model.fallbacks` above, and for the same reason: every existing gen
     # must compile to the bytes it did before the primitive existed, or
     # upgrading diffs every downstream golden snapshot.
-    **(defs[:exclude_from_prefix]&.any? ? { 'excludeFromPrefix' => defs[:exclude_from_prefix] } : {}),
+    **(defs[:exclude_from_prefix]&.any? ? { excludeFromPrefix: defs[:exclude_from_prefix] } : {}),
     'policies' => {
       'tools_allowed' => (defs[:tools] || []),
       'correctors' => (defs[:correctors] || []),
       'constraints' => (defs[:constraints] || {}),
       'grounding' => defs[:grounding],
+      # #274 DEC-008: absent-when-unset, so a gen that never declares
+      # `grounded_in_tools` compiles byte-identically — same splat shape as
+      # `excludeFromPrefix` above.
+      **(defs[:tool_grounding] ? { 'tool_grounding' => defs[:tool_grounding] } : {}),
       'security' => Cambium.flatten_slot_state(defs[:security]),
       'budget'   => Cambium.flatten_slot_state(defs[:budget]),
       'memory'           => resolved_memory,

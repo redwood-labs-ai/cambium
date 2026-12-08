@@ -157,6 +157,13 @@ export type GenerateWithToolsOpts = {
    *  `supportsPromptCacheControl` never see it, because the runner folds it
    *  back into that message before dispatch. */
   cachedPrefix?: string;
+  /** `'none'`: send `tools` as declared, but the model may not call one.
+   *  The runner sets it on a forced-final turn and on every turn of a gen
+   *  whose tool budget is 0, so those requests keep the same tools prefix as
+   *  the turns that can call a tool and still read their prompt cache. It
+   *  reaches only a provider that sets `supportsToolChoiceNone`; for every
+   *  other provider the runner sends `tools: []` instead, as before. */
+  toolChoice?: 'none';
 };
 
 // #275 DEC-006: mode :decision. A Jev-style provider answers a set of typed
@@ -248,6 +255,11 @@ export interface CambiumProvider {
    *  `cachedPrefix` in both methods. See `COMPATIBILITY.md` § Behavior
    *  register. */
   supportsPromptCacheControl?: boolean;
+  /** Whether `generateWithTools` honors `GenerateWithToolsOpts.toolChoice
+   *  === 'none'`: it sends the tools and forbids a call. When false (or
+   *  absent), the runner never sets `toolChoice` and sends `tools: []` on a
+   *  turn that may not call a tool, so the request is the same as before. */
+  supportsToolChoiceNone?: boolean;
   /** Optional context appended to the thrown error when a fetch to this
    *  provider fails (the "check CAMBIUM_OMLX_BASEURL…" hint). */
   fetchFailureHint?: string;

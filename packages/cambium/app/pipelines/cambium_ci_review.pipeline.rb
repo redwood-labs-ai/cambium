@@ -35,9 +35,34 @@ class CambiumCiReview < Pipeline
   # subtracted from — see `app/systems/cambium_pr_reviewer.system.md`.
   input :surfaces, schema: CambiumTouchedSurfaces
 
-  # Two-stage chain. Cheap by Cambium standards — most PRs land well
-  # under the cap.
-  budget tokens: 100_000
+  # COUPLED TO `MAX_BYTES` in `.forgejo/workflows/ci-review.yml` — neither
+  # number can move without the other. The budget charges **input** tokens
+  # too (`budget.addTokens(usage.total_tokens)`, and `total_tokens` is prompt +
+  # completion), so the whole diff is billed here.
+  #
+  # Worst case at MAX_BYTES=200000, pessimistic 2.5 bytes/token:
+  #
+  #   stage 1 input   ~80,000 tok   (200,000 B diff)
+  #   stage 1 output   32,000 tok   (max_tokens)
+  #   stage 2         ~39,000 tok   (7 KB system + analysis, 32,000 output)
+  #   repair headroom ~40,000 tok   (2 attempts)
+  #                            ----
+  #                     ~191,000 tok
+  #
+  # 100_000 was sized for the old 60 KB cap (~15-20k input tokens); the
+  # comment here used to say "most PRs land well under the cap", which was
+  # true until MAX_BYTES went to 200000 and stopped being true for a PR of
+  # that size. 200_000 is sized to match the cap the pipeline is now allowed
+  # to receive, and still bounds spend — it is not unlimited. Re-derive BOTH
+  # numbers together.
+  #
+  # Do not read this as a fix for anything. PR #333's review job failed at
+  # 5m40s and failed again at 5m38s AFTER this was raised to 200_000, so the
+  # budget was not the cause — that failure is still unexplained, and its log
+  # was never read (this Forgejo exposes no Actions log API). An earlier note
+  # here claimed #333 "failed one byte over"; that was a guess, it was wrong,
+  # and it is why this paragraph no longer asserts a cause.
+  budget tokens: 200_000
 
   # Stage 1: classify the diff into structured analysis. The analyzer
   # sees the raw diff text.

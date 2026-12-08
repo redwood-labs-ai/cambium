@@ -21,11 +21,11 @@ describe('#224 readRunDir / tryReadRunDir', () => {
   });
 
   it('parses a path containing whitespace (the bug this fixes)', () => {
-    const dir = '/Users/x/My Projects/cambium/runs/run_1';
+    const dir = '/Users/x/My Projects/cambium/runs/run_1'; // path-lint:ok synthetic path, exercises whitespace quoting
     const s = emit(dir, `${dir}/trace.json`);
     expect(readRunDir(s)).toBe(dir);
     // The old pattern truncated here — guard against a regression to it.
-    expect(s.match(/dir=(\S+)/)![1]).toBe('/Users/x/My');
+    expect(s.match(/dir=(\S+)/)![1]).toBe('/Users/x/My'); // path-lint:ok same synthetic path
   });
 
   it('strips the "(not yet created)" suffix rather than capturing it', () => {

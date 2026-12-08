@@ -253,6 +253,180 @@ When `fields:` is omitted, the `fields` key is absent from the IR and all leaves
 
 Invalid strategies are rejected at compile time: `grounded_in :doc, verify: :bogus` raises a `CompileError` ("verify: must be nil or one of :field_values").
 
+### The 32-character document floor (#327)
+
+Value-level verification is **fail-open below 32 characters** of trimmed source text (`MIN_GROUNDED_DOC_CHARS` in `runner.ts`). A document under the floor skips the check entirely with `ok: true` and `meta: { skipped: 'no substantive grounding document', doc_chars, min_doc_chars }` on the `GroundingFieldValueCheck` step.
+
+The rationale: no substantive field value can be grounded in a 3-character document (the case that motivated the floor was a filing-grounded gen invoked without its filing — the "document" was just the ticker symbol). Checking against it manufactures a failure for every extracted value, buying two repair generations and then a `deleted_by_repair` hard-fail — the run dies for an input that was never groundable. Skipping is the honest report: **a tiny document is unverified by design.** The `GroundingMissing` pre-flight still catches a truly absent document, so this is a floor, not a hole.
+
+Consumers of `verify: :field_values` who need hard guarantees should treat `skipped` meta on `GroundingFieldValueCheck` as its own signal — e.g. alert on it — rather than assuming `ok: true` means "verified".
+
+## Grounding against tool results: `grounded_in_tools` (#274)
+
+`grounded_in` verifies output against a **source document**. Agentic gens often have no
+document — the source of truth for most fields is what the *tools* returned during the
+run. `grounded_in_tools` verifies against that instead:
+
+```ruby
+class QuoteAnalyst < GenModel
+  mode :agentic
+  uses :quote
+  returns do
+    field :volume, Integer
+    field :price, Float
+  end
+  grounded_in_tools fields: [:volume, :price]
+end
+```
+
+After generation the runner checks each **numeric leaf** in the output against the numbers
+the run's own tools returned, emits a `GroundingToolValueCheck` row, and feeds failures
+into one repair attempt on the gen's model. See [[C - Trace (observability)]] and
+[[C - Repair Loop]].
+
+### Why a sibling keyword and not a `verify:` value
+
+`grounded_in`'s positional `source` **must** resolve to non-empty `ir.context[source]` —
+the runner fails the run with `GroundingMissing` otherwise. Tool results are not a context
+key, so a `verify: :tool_results` value would force either a dummy context key or an IR with
+`policies.grounding.verify` and no `source`, which every grounding code path assumes exists.
+A sibling keyword leaves `grounded_in` byte-for-byte untouched. It requires `mode :agentic`;
+any other mode is a `CompileError`.
+
+### `fields:` is required
+
+Unlike `grounded_in`'s optional allowlist, `fields:` **must** be given. An agentic output is
+mostly *not* tool-sourced — summaries, computed percentages, dates, rationales — so an
+optional allowlist makes those fail by construction, and every firing costs a repair
+attempt. Omitting `fields:` (or passing a non-Symbol / empty array) is an `ArgumentError`
+at compile time.
+
+The allowlist gates at **depth 0 only**, exactly as `field_values` does: everything *under*
+a named top-level key is checked in full, at any depth. So a nested tool-sourced leaf is
+reachable by naming its ancestor — but naming the ancestor also drags in every other numeric
+leaf beneath it, derived ones included.
+
+### What is checked — and what is not
+
+**Numeric leaves only.** A leaf is checked iff it is a number, or a string that is purely a
+number (optional currency mark, digits, thousands separators, one decimal point).
+Comparison is numeric equality with a float-representation epsilon (~9 significant digits),
+so `305.93` matches a tool's `"305.9300"`. A *rounded* value fails: the check asks "did you
+copy the number", and a rounded number is not the number.
+
+**Strings are never verified.** This is a deliberate gap, not an oversight:
+
+- *Substring presence* (what `field_values` does) passes a wrong identifier that appears as a
+  **peer mention** — a run was recorded where `"Micron"` passed because it appeared in a search
+  snippet about a different company.
+- *Whole-scalar equality* would fix that, but prose-returning tools have no discrete scalars,
+  so correct values fail — and a false failure here buys a repair that can hard-fail the run
+  via the deletion guard. A check that fails correct values is worse than no check.
+
+So `ticker` and `company` stay **unverified**. Say so when you rely on this primitive.
+
+**Matching is corpus-wide, not field-bound.** A value passes if it collides with *any* number
+any tool returned: if a tool returns `{ price: 305.93, volume: 28229375 }` and the model
+reports `volume: 305.93`, that wrong value passes. Field-bound matching needs a per-field →
+per-tool-call binding this primitive does not have. Separately, integers past float64's
+exact-integer range (~9e15) can collide at `JSON.parse` before the check runs.
+
+### Only tools returning structured numeric JSON contribute a corpus
+
+**Cambium's built-in tools return prose and contribute nothing.** `web_search` is
+`{ results: [{ title, url, snippet }] }` — every leaf a string — so a gen grounded in the
+built-ins has an empty corpus and this primitive **verifies nothing**. It has a corpus only
+when app- or plugin-supplied tools return structured numeric data.
+
+Custom tools are first-class here, and need no special support: post-RED-221 there is one
+dispatch path for built-in and app-supplied tools alike, and every tool must declare an
+`outputSchema` (`ToolRegistry.loadFromDir` throws without it). So the pairing is:
+
+```
+cambium new tool GetQuote   →   declare volume: { type: "number" } in its outputSchema
+                             →   grounded_in_tools fields: [:volume]
+```
+
+Because every tool declares an `outputSchema`, groundability is statically knowable: the
+trace row carries `groundable_tools` and `non_groundable_tools` naming which dispatched tools
+can ground. Use them.
+
+### An empty corpus skips — and the skip says why
+
+Three different situations produce an empty corpus, and the row names which one, so a skip can
+never masquerade as "no tools were called". **Two of the three are a skip; one is a failure:**
+
+| `meta.skipped` | Means | Row |
+|---|---|---|
+| `'no tool calls'` | nothing dispatched | `ok: true` — skip |
+| `'no successful tool calls'` | calls dispatched, **all failed** | **`ok: false` — the run fails** |
+| `'tool results contained no numeric values'` | calls succeeded, returned no numbers | `ok: true` — skip |
+
+Total tool failure fails the run rather than skipping (SEC-F2). A gen that declared
+`grounded_in_tools` asked not to ship unverified numbers, and a run whose every dispatch failed is
+precisely when the model has no data and invents the most — the exact failure class this primitive
+exists for. The other two stay green because neither is a dispatch failure: nothing was attempted, or
+the tools answered with prose that DEC-002 deliberately does not check.
+
+`ok: true` on a skip does **not** mean verified — treat `meta.skipped` as its own signal, the same
+discipline as the 32-character floor above.
+
+**`cambium replay` skips by construction**: replay re-executes the post-Generate tail and
+never runs the agentic loop, so no corpus exists and the check skips. On a replayed
+tool-grounded run, the skip row is the signal.
+
+### What makes the run fail — deliberately stricter than `grounded_in`
+
+A run fails (`ok: false`) in three cases:
+
+1. **The repair deletes a grounded value** (RED-175) — an output that lost provenance is never
+   reported as grounded.
+2. **Every dispatched tool call failed**, so nothing could be verified against anything (SEC-F2).
+3. **The repair leaves a number ungrounded.** This is where `grounded_in_tools` is deliberately
+   **stricter** than the citation and field-value grounding sites, which accept after one repair
+   attempt and still report `ok: true`.
+
+The reason is the shape of the source. A tool result is a structured scalar, so exact comparison is
+*meaningful* — the verifier is only ever as weak as its source forces it to be, and a structured
+source does not force weakness. Freeform prose cannot support that standard, which is why the
+document paths accept a healed-on-average repair and stay lenient. Accepting an unhealed number
+anyway would ship the exact bug #274 was filed for.
+
+So the promise this primitive makes is the strong one: **every `ok: true` run has a numeric value
+that came from the run's own tools**, or no check ran at all (see the skip reasons above — check
+`meta.skipped` before trusting `ok`).
+
+Note the asymmetry with the deletion guard: dropping a value that had **failed** is the repair
+working, not a deletion. Only losing a value that had **passed** trips case 1.
+
+### What the repair sees — and what that exposes
+
+A tool-values repair is a semantic site: it runs on the gen's model, and it is handed a labelled
+index of the run's tool results in the **uncached tail** of the repair prompt (DEC-007). Each entry
+names the tool, its **input arguments** (truncated to 200 chars), and the numeric values it returned.
+
+Two consequences worth knowing:
+
+- **Tool arguments reach a provider request the agentic transcript does not.** The repair dispatch is
+  a fresh request without the conversation. The exposure delta is small — the same model already saw
+  those arguments when it chose to make the call — but it is a *new* request carrying them, and there
+  is no redaction point if a tool legitimately takes a credential as an argument. If your tools accept
+  secrets, do not put them in arguments.
+- **The evidence is capped at 60 000 chars.** The cap bounds the evidence *text* only. The
+  verification corpus stays complete on purpose: a truncated corpus would report genuinely-grounded
+  values as ungrounded, and a false failure here buys a repair that can hard-fail the run.
+
+### IR output
+
+```json
+"policies": {
+  "tool_grounding": { "fields": ["volume", "price"] }
+}
+```
+
+Absent entirely when undeclared, so an existing gen compiles byte-identically. A gen may
+declare `grounded_in`, `grounded_in_tools`, both, or neither — independently.
+
 ## Future: richer source types
 
 URL fetching and magic-byte sniffing complete the design in [RED-383 v2](https://linear.app/redwood-labs/issue/RED-383). The v1 file-paths-only cut covers the canonical "ground in this PDF on disk" friction without dragging in the SSRF-guard / allowlist work URLs need.

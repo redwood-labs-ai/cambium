@@ -68,6 +68,13 @@
     ],
     "description": "Citation-grounded generation"
   },
+  "Grounded in tool results": {
+    "prefix": "groundedtools",
+    "body": [
+      "grounded_in_tools fields: [${1::price}]"
+    ],
+    "description": "Verify numeric output against the run's own tool results (#274, agentic only)"
+  },
   "Agentic mode": {
     "prefix": "agentic",
     "body": [

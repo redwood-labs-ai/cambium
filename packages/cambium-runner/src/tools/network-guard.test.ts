@@ -85,6 +85,24 @@ describe('isPrivateIp', () => {
   });
 });
 
+describe('time-machine: allowlist-named IP literals beat block_private', () => {
+  it('allows 127.0.0.1 when explicitly named in the allowlist', () => {
+    const d = checkHost('127.0.0.1', policy({ allowlist: ['127.0.0.1'] }));
+    expect(d.allowed).toBe(true);
+    if (d.allowed) expect(d.matched).toBe('allowlist_ip');
+  });
+  it('still blocks unlisted private IPs', () => {
+    const d = checkHost('10.0.0.5', policy({ allowlist: ['127.0.0.1'] }));
+    expect(d.allowed).toBe(false);
+    if (!d.allowed) expect(d.reason).toBe('block_private');
+  });
+  it('denylist still beats an allowlist-named IP', () => {
+    const d = checkHost('127.0.0.1', policy({ allowlist: ['127.0.0.1'], denylist: ['127.0.0.1'] }));
+    expect(d.allowed).toBe(false);
+    if (!d.allowed) expect(d.reason).toBe('denylist');
+  });
+});
+
 describe('AUD-001: checkHost blocks IPv4-mapped IPv6 SSRF literals', () => {
   it('blocks ::ffff:169.254.169.254 (IMDS hex-pair form) with wildcard allowlist', () => {
     // This was the exact bypass: Node URL parses http://[::ffff:a9fe:a9fe]/ →

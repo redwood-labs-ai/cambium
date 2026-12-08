@@ -4,7 +4,7 @@
  *
  * Two hardcoded sites, one fix: `buildCacheablePrefix`'s OUTPUT_JSON_TEMPLATE
  * tail (feeds handleGenerate / handleAgenticGenerate / prewarmFanOut / the
- * five semantic repair sites) and `handleRepair`'s structural (no `source`)
+ * six semantic repair sites) and `handleRepair`'s structural (no `source`)
  * repair prompt. Both now classify additionalProperties via the SAME
  * `additionalPropertiesState` helper `schemaPromptBlock`'s SCHEMA-block
  * closing uses — so the two blocks of one prompt can never contradict each

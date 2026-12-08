@@ -23,8 +23,9 @@ were used only to locate the release and are cited in §9.
 | Source | Detail |
 |---|---|
 | Local install | Omarchy **3.8.5** (`~/.local/share/omarchy`, `git describe` → `v3.8.4-5-gf4378f0d`) |
-| Quattro source read at | `origin/quattro` @ **`7d58bb9a`** ("Merge PR #7972 from acrogenesis/harden-browser-policy-dirs"), i.e. slightly past `v4.0.2` |
+| Quattro source read at | `origin/quattro` @ **`7d58bb9a`** ("Merge PR #7972 from acrogenesis/harden-browser-policy-dirs"), i.e. slightly past `v4.0.2`. (#295) The pin was past the newest local tag at vendoring time; upstream has since tagged **`v4.5.0`** through it, so the vendored bytes now ship inside an upstream release. Upstream is otherwise far ahead of the pin (221 lines of MenuModel churn by `v4.5.0`) — re-vendoring stays out of scope per §5.8 NON-GOALS. |
 | Tags present locally | `v4.0.0-beta3`, `v4.0.0`, `v4.0.1`, `v4.0.2` |
+| License | Upstream is **MIT** (LICENSE, Copyright (c) David Heinemeier Hansson). The vendored copy carries the notice in its header (#295). |
 | Remote | `https://github.com/basecamp/omarchy.git` |
 | Release date | 4.0.0 "Quattro" — 2026-08-14 |
 | Also inspected | `origin/hermes-agent` (unmerged; adds an 11th agent CLI) |
@@ -203,11 +204,13 @@ should never be positioned as one. Agents are for open-ended work a human is
 supervising. Cambium is for the jobs the *OS itself* needs done, where the
 answer has a shape, the cost has a ceiling, and a wrong answer is visible.
 
-**Realistic distribution posture:** build as a **plugin + AUR/community package**,
-not as an upstream PR. Quattro's plugin system exists exactly for this ("you can
-turn pieces of the desktop off, swap them out, or write your own without touching
-a line of Omarchy's source"), and the distribution mechanism is a public git repo.
-Plan for zero upstream merges; treat any as upside.
+**Realistic distribution posture:** build as a **plugin, installed via
+`omarchy plugin add` (git)** — not as an upstream PR, and not as an AUR package
+(v2: DEC-004 dropped AUR for the plugin; see §5.6). Quattro's plugin system
+exists exactly for this ("you can turn pieces of the desktop off, swap them
+out, or write your own without touching a line of Omarchy's source"), and the
+distribution mechanism is a public git repo. Plan for zero upstream merges;
+treat any as upside.
 
 ---
 
@@ -374,7 +377,7 @@ Each candidate below is scored against:
 | 5.9 | MCP adapter + self-describing catalog (v2) — the agent-facing door | **1** | S–M | No |
 | 5.10 | The `cambium` skill for roster agents (v2) | **1** | S | No |
 | 5.3 | `omarchy-agent-usage-cambium` collector | **1** | S | No |
-| 5.6 | Packaging: AUR package + Ruby-free runtime mode | **1 (prereq)** | **S** (verified, §7.8) | No |
+| 5.6 | Packaging: `omarchy plugin add` distribution + Ruby-free runtime mode (v2: AUR dropped, DEC-004) | **1 (prereq)** | **S** (verified, §7.8) | No |
 | 5.4 | `diagnose-crash` as a grounded gen, shipped *alongside* the skill | 2 | M | No |
 | 5.5 | Other OS-owned gens + the command-catalog tool roster (v2) | 2 | varies | No |
 | 6.8 | `cambium promote <run-id>` — run → fixture in one move (v2) | 2 | S | No |
@@ -612,18 +615,33 @@ property for every embedded/OS/appliance context, not just this one. It is
 probably the single most strategically valuable engineering item in this
 document, because it is reusable far beyond Omarchy.
 
-Consequences to work through: `cambium run` currently compiles from
-`.cmb.rb`; a precompiled-IR path needs a supported entry point (`cambium serve`
-already loads a workspace, so this may mostly exist). Users writing *their own*
-gens would still need Ruby — that is fine and should be stated: consuming
-shipped gens needs Node; authoring gens needs Ruby.
+**(v2) Shipped.** The consequence this section used to flag as open work is
+done: `cambium run --ir <file.ir.json>` executes a precompiled artifact
+directly, and `cambium serve --precompiled|--ir-dir` boots a whole workspace
+from precompiled IR — both no Ruby on PATH (#195). Users writing *their own*
+gens still need Ruby — that remains true and worth stating: consuming shipped
+gens needs Node; authoring gens needs Ruby.
 
-**Package shape.** AUR package `cambium` (or `cambium-bin`) depending on
-`nodejs`; optional `cambium-omarchy` carrying the plugin + shim + systemd unit +
-the shipped gens as precompiled IR. Note Omarchy's own repo is currently
-`SigLevel = Optional TrustAll` — do not treat their repo signing posture as a
-model for ours; given Cambium's supply-chain doctrine (`SECURITY.md`), we should
-sign.
+**Package shape (v2 — reverses the AUR assumption above; DEC-004/DEC-009,
+Phase D).** ~~AUR package `cambium` (or `cambium-bin`) depending on `nodejs`;
+optional `cambium-omarchy` carrying the plugin + shim + systemd unit + the
+shipped gens as precompiled IR.~~ There is no AUR artifact for the plugin, and
+none is planned for the runtime either. Distribution is Omarchy's own
+mechanism: `omarchy plugin add
+https://source.deerlarch.net/sbkeider/cambium-omarchy.git --enable`, cloning
+into `~/.config/omarchy/plugins/redwood.cambium/` (plugin id `redwood.cambium`,
+DEC-005) — user-owned, not pacman-owned (C-4). The precompiled-IR runtime this
+section argues for ships *inside that same git repo*, as a vendored, prebuilt,
+dependency-free bundle (DEC-009): the target machine runs no `npm install` and
+needs no Ruby, just `omarchy plugin add`.
+
+Package signing has no equivalent here — a `git clone` is not a pacman
+transaction, so there is no `SigLevel` to set. What integrity actually rests on
+under this model: HTTPS transport to the git remote, the remote's own access
+control (Forgejo), and the commit the user is cloning at the moment they run
+`--enable`. Omarchy's `SigLevel = Optional TrustAll` posture is moot here for
+the same reason it was never a model to imitate — there is no repo signing
+layer in either case, just a different trust boundary.
 
 ---
 
@@ -833,11 +851,15 @@ beyond Omarchy and should be ticketed independently of any Omarchy decision.
 8. **(v2) §5.6 is smaller than v1 feared.** Verified in the Cambium repo:
    engine mode already materializes `<gen>.ir.json` at build time
    (`cli/compile.mjs`), and `runGenFromIr` consumes IR with no Ruby anywhere.
-   The gap is only (a) a precompiled-IR boot path for `cambium serve`, which
+   ~~The gap is only (a) a precompiled-IR boot path for `cambium serve`, which
    today spawns `ruby compile.rb` per catalog entry at boot, and (b) a
    `cambium run` form that accepts an `.ir.json`. CLI plumbing over an
-   existing runtime capability — estimate S, not M. The "Ruby is a build-time
-   dependency" framing in §5.6 stands, now with lower risk.
+   existing runtime capability — estimate S, not M.~~ **Shipped as #195:** both
+   gaps are closed — `cambium serve --precompiled|--ir-dir` boots without
+   spawning `ruby compile.rb` per catalog entry, and `cambium run --ir
+   <file.ir.json>` executes a precompiled artifact directly. The "Ruby is a
+   build-time dependency" framing in §5.6 stands, now verified in production
+   rather than estimated.
 
 ---
 

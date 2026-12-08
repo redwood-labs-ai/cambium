@@ -7,7 +7,7 @@
       "source": "packages/cambium/app/gens/web_researcher.cmb.rb"
     },
     "model": {
-      "id": "omlx:orinth-1.0-35b@q8_0",
+      "id": "omlx:glm-5.3-flash",
       "temperature": 0.2,
       "max_tokens": 800
     },

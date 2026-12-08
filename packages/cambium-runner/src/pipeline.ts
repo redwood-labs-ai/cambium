@@ -20,10 +20,11 @@ import { execSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { runGen, makeGenerateText, type IR, type IRInternal, type RunGenResult } from './runner.js';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { runGen, makeGenerateText, makeGenerateWithTools, type IR, type IRInternal, type RunGenResult } from './runner.js';
 import { resolveCompileRb } from './compile-rb.js';
-import { buildGenSystem, buildCacheablePrefix, type GenerateTextFn } from './step-handlers.js';
+import { buildGenSystem, buildCacheablePrefix, type GenerateTextFn, type GenerateWithToolsFn } from './step-handlers.js';
+import { ToolRegistry } from './tools/registry.js';
 import { extractDocuments } from './documents.js';
 import { buildBuiltinRegistry } from './providers/builtins.js';
 import { resolveAppRoot } from './app-root.js';
@@ -361,6 +362,17 @@ export async function runPipelineFromIr(
     await providerRegistry.loadFromEngineDir(engineDir);
   }
   const generateText = makeGenerateText(providerRegistry, []) as GenerateTextFn;
+  // An agentic branch is warmed through the tools path, so the warm-up needs
+  // the same tool definitions the branch will send. Loaded on first use only:
+  // most pipelines have no agentic fan-out branch and never pay for it. The
+  // load order matches runGen's (builtin < app plugin < engine sibling), so a
+  // warm-up lists exactly the definitions the branch's own run lists.
+  const generateWithTools = makeGenerateWithTools(providerRegistry, []) as GenerateWithToolsFn;
+  let warmupToolRegistry: Promise<ToolRegistry> | null = null;
+  const toolDefsFor = async (allowlist: string[]): Promise<any[]> => {
+    warmupToolRegistry ??= loadWarmupToolRegistry(appPkgRoot, engineDir);
+    return (await warmupToolRegistry).toOpenAIFormat(allowlist);
+  };
 
   // ── Parse pipeline inputs ────────────────────────────────────────────
   // Phase B.1: single declared input slot — the CLI `--arg` value (carried
@@ -467,6 +479,8 @@ export async function runPipelineFromIr(
     compileRb,
     appCorrectors,
     generateText,
+    generateWithTools,
+    toolDefsFor,
   };
   // Seed the top-level dispatch's running prior. Nothing precedes the
   // first top-level operator on a fresh run, so the seed is null. On a
@@ -671,6 +685,11 @@ interface DispatchContext {
    *  Built once from a registry anchored on the same app-root as the
    *  branches; branch inference still runs through per-branch runGen. */
   generateText: GenerateTextFn;
+  /** Same, for an agentic branch: its warm-up goes through the tools path. */
+  generateWithTools: GenerateWithToolsFn;
+  /** The OpenAI-format tool definitions an agentic branch sends, for its
+   *  warm-up. Loaded once, on the first agentic warm-up. */
+  toolDefsFor: (allowlist: string[]) => Promise<any[]>;
 }
 
 interface DispatchResult {
@@ -717,6 +736,8 @@ async function dispatchOperatorList(
     compileRb: ctx.compileRb,
     appCorrectors: ctx.appCorrectors,
     generateText: ctx.generateText,
+    generateWithTools: ctx.generateWithTools,
+    toolDefsFor: ctx.toolDefsFor,
   };
 
   let prevOutput = seedPrior;
@@ -994,6 +1015,10 @@ interface RunStepContext {
   /** Pipeline-layer dispatcher for fan-out cache prewarm (forwarded from
    *  DispatchContext). */
   generateText: GenerateTextFn;
+  /** Tools-path dispatcher and tool definitions for warming an agentic
+   *  branch (forwarded from DispatchContext). */
+  generateWithTools: GenerateWithToolsFn;
+  toolDefsFor: (allowlist: string[]) => Promise<any[]>;
 }
 
 interface StepTrace {
@@ -1252,6 +1277,17 @@ function compileGenIr(genFile: string, method: string, compileRb: string): any {
 // into the provider cache, not to produce output. Keep it minimal.
 const PREWARM_MAX_TOKENS = 16;
 
+const RUNNER_DIR = dirname(fileURLToPath(import.meta.url));
+
+// The tool definitions a branch's own runGen would load, in the same order.
+async function loadWarmupToolRegistry(appPkgRoot: string, engineDir: string | null | undefined): Promise<ToolRegistry> {
+  const registry = new ToolRegistry();
+  await registry.loadFromDir(join(RUNNER_DIR, 'builtin-tools'));
+  await registry.loadFromDir(join(appPkgRoot, 'app/tools'));
+  if (engineDir) await registry.loadFromDir(engineDir);
+  return registry;
+}
+
 interface PrewarmSummary {
   /** Distinct (model tier × prefix) groups found. With `skipped` set this is
    *  how many groups the eligible branches split into — all of them singletons,
@@ -1264,6 +1300,12 @@ interface PrewarmSummary {
   /** Tokens the warm-up calls actually spent (folded into the fan-out's
    *  rollup so a budget-capped pipeline's trace reflects true cost). */
   tokens: number;
+  /** Each completed warm-up's model and provider usage, cache writes
+   *  included. Present only when a warm-up reported usage. Kept out of the
+   *  `meta.usage` shape on purpose: a cost reader that walks the trace for
+   *  `meta.usage` would otherwise count the warm-up twice if it already
+   *  infers it. A reader that sees `calls` can price the warm-up exactly. */
+  calls?: Array<{ model: string; usage: any }>;
   /** Set when the whole prewarm was skipped. `no-shared-prefix`: every
    *  cacheable branch is its own (tier × prefix) group, so a warm-up would
    *  write a cache only one branch ever reads — pure cost (RED-183). */
@@ -1314,6 +1356,11 @@ export async function prewarmFanOut(
     fallbacks: string[] | undefined;
     schema: any;
     documents: any[];
+    /** Set for an agentic branch: its warm-up goes through the tools path
+     *  with these definitions, so the cached prefix opens with the same
+     *  tools block the branch sends. */
+    tools?: any[];
+    effort?: any;
   }
   const groups = new Map<string, Group>();
   // Branches that reached the group-building step — i.e. are cacheable.
@@ -1331,17 +1378,18 @@ export async function prewarmFanOut(
       const subIr = precompiled.get(`${branch.agent}::${method}`);
       if (!subIr) continue; // compile failed → excluded (runBranch surfaces it)
 
-      // #228 (DEC-005): an agentic sub-gen can never read this warm-up.
-      // Prewarm fires through `generateText`, which sends NO tools, and
-      // Anthropic builds cache prefixes `tools` → `system` → `messages`,
-      // each level on top of the last — so a tools-less warm-up diverges
-      // from the real agentic call at the very first level of the
-      // hierarchy. The entry it writes is unreadable by definition, which
-      // makes the warm-up pure cost. Excluded like any other non-cacheable
-      // branch: BEFORE `eligible++`, so it is never counted as evidence of
-      // a shared prefix (the RED-183 invariant). Teaching prewarm to send
-      // the tools array is the follow-up, not this ticket.
-      if (subIr.mode === 'agentic') continue;
+      // #228 (DEC-005) said an agentic sub-gen could never read a warm-up,
+      // because the warm-up went through `generateText`, which sends no
+      // tools, and Anthropic builds the cache `tools` → `system` → `messages`.
+      // An agentic branch is now warmed through the tools path instead: the
+      // same tool definitions, the agentic system text and the agentic prefix
+      // (no grounding gate, no output template), with `toolChoice: 'none'` so
+      // the warm-up cannot start a tool call. On Claude Opus 5.5 a tool_choice
+      // change keeps every cache level (measured 2026-12-01), so the branch's
+      // real turns read the warm-up. Anthropic's caching docs list tool_choice
+      // as a messages-cache invalidator; where a model behaves that way, the
+      // warm-up still covers the tools and system levels.
+      const agentic = subIr.mode === 'agentic';
 
       const schema = subIr.returnSchema ?? ctx.contractsMod[subIr.returnSchemaId];
       if (!schema) continue;
@@ -1353,16 +1401,25 @@ export async function prewarmFanOut(
 
       const docInput = await extractDocuments(mergedIr);
 
-      const system = buildGenSystem(mergedIr, schema);
-      const { cacheablePrefix, useCachedPrefix } = buildCacheablePrefix(mergedIr, schema, docInput);
+      const system = buildGenSystem(mergedIr, schema, agentic ? { agentic: true } : undefined);
+      const { cacheablePrefix, useCachedPrefix } = buildCacheablePrefix(
+        mergedIr,
+        schema,
+        docInput,
+        // The same options handleAgenticGenerate passes, so the bytes match.
+        agentic ? { requireGrounding: false, includeOutputTemplate: false } : undefined,
+      );
       if (!useCachedPrefix) continue; // ungrounded or below the cache floor
+      const tools = agentic ? await ctx.toolDefsFor(subIr.policies?.tools_allowed ?? []) : undefined;
       eligible++;
 
       // Anthropic's cache is per-model, and a differing system/prefix within
       // a tier is a different cache entry — so the key is model + a hash of
       // the exact cached bytes. Reviewers sharing system+returns+grounding
       // collapse to one warm-up per tier.
-      const digest = createHash('sha1').update(`${system}\0${cacheablePrefix}`).digest('hex');
+      // The tools block opens the prefix, so it is part of the key.
+      const toolsKey = tools ? JSON.stringify(tools) : '';
+      const digest = createHash('sha1').update(`${toolsKey}\0${system}\0${cacheablePrefix}`).digest('hex');
       const key = `${subIr.model.id}\0${digest}`;
       if (!groups.has(key)) {
         groups.set(key, {
@@ -1373,6 +1430,7 @@ export async function prewarmFanOut(
           fallbacks: subIr.model.fallbacks,
           schema,
           documents: docInput.documents,
+          ...(agentic ? { tools, effort: subIr.effort } : {}),
         });
       }
     } catch {
@@ -1400,27 +1458,19 @@ export async function prewarmFanOut(
   }
 
   const results = await Promise.allSettled(
-    [...groups.values()].map((g) =>
-      ctx.generateText({
-        model: g.model,
-        system: g.system,
-        prompt: 'cache warm-up',
-        cachedPrefix: g.cacheablePrefix,
-        max_tokens: PREWARM_MAX_TOKENS,
-        temperature: g.temperature,
-        jsonSchema: g.schema,
-        documents: g.documents,
-        fallbacks: g.fallbacks,
-      }),
-    ),
+    [...groups.values()].map((g) => (g.tools ? warmAgenticGroup(g, ctx) : warmGroup(g, ctx))),
   );
   let fired = 0;
   let failed = 0;
   let tokens = 0;
-  for (const r of results) {
+  const calls: Array<{ model: string; usage: any }> = [];
+  const groupList = [...groups.values()];
+  for (const [i, r] of results.entries()) {
     if (r.status === 'fulfilled') {
       fired++;
       tokens += r.value?.usage?.total_tokens ?? 0;
+      const value: any = r.value;
+      if (value?.usage) calls.push({ model: value.modelUsed ?? groupList[i].model, usage: value.usage });
     } else {
       failed++;
       process.stderr.write(
@@ -1428,7 +1478,42 @@ export async function prewarmFanOut(
       );
     }
   }
-  return { groups: groups.size, fired, failed, tokens };
+  return { groups: groups.size, fired, failed, tokens, ...(calls.length > 0 ? { calls } : {}) };
+}
+
+function warmGroup(g: any, ctx: RunStepContext) {
+  return ctx.generateText({
+    model: g.model,
+    system: g.system,
+    prompt: 'cache warm-up',
+    cachedPrefix: g.cacheablePrefix,
+    max_tokens: PREWARM_MAX_TOKENS,
+    temperature: g.temperature,
+    jsonSchema: g.schema,
+    documents: g.documents,
+    fallbacks: g.fallbacks,
+  });
+}
+
+// The warm-up message layout is the one handleAgenticGenerate sends on its
+// first turn: the system text as a system message, then the user message the
+// prefix is attached to. Only the uncached text after the prefix differs.
+function warmAgenticGroup(g: any, ctx: RunStepContext) {
+  return ctx.generateWithTools({
+    model: g.model,
+    messages: [
+      { role: 'system', content: g.system },
+      { role: 'user', content: 'cache warm-up' },
+    ],
+    tools: g.tools,
+    toolChoice: 'none',
+    max_tokens: PREWARM_MAX_TOKENS,
+    temperature: g.temperature,
+    effort: g.effort,
+    documents: g.documents,
+    fallbacks: g.fallbacks,
+    cachedPrefix: g.cacheablePrefix,
+  });
 }
 
 async function runFanOut(

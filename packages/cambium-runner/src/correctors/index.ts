@@ -4,6 +4,7 @@ import { dates } from './dates.js';
 import { currency } from './currency.js';
 import { citations } from './citations.js';
 import { fieldValues } from './field_values.js';
+import { toolValues } from './tool_values.js';
 
 export type { CorrectorContext, CorrectorFn, CorrectorResult, CorrectorIssue, MatchedVia } from './types.js';
 
@@ -19,6 +20,8 @@ export type { CorrectorContext, CorrectorFn, CorrectorResult, CorrectorIssue, Ma
 // rather than reading a module-global.
 export const builtinCorrectors: Readonly<Record<string, CorrectorFn>> = Object.freeze({
   math, dates, currency, citations, field_values: fieldValues,
+  // #274: verifies numeric output values against the run's own tool results.
+  tool_values: toolValues,
 });
 
 // RED-275 back-compat: `registerAppCorrectors` was the only way to

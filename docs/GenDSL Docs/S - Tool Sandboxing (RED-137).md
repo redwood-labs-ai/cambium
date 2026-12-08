@@ -88,9 +88,20 @@ Budget state lives on the run context, not global. Counters per
 
 - `calls` — incremented before dispatch.
 
-Per-run limits (`per_run:`): `max_calls` (total tool invocations), `max_tokens`
+Per-run limits (`per_run:`): `max_calls` (total tool invocations; `0` lists the
+tools but allows no call, see [[P - mode]]), `max_tokens`
 (total prompt + completion tokens), `max_duration` (wall-clock elapsed time,
 e.g. `"5m"`). See [[P - Policy Packs (RED-214)]] for the full shape and enforcement notes.
+
+Per-tool `max_calls: 0` is valid and means **disabled**: the policy
+`per_tool: { web_search: { max_calls: 0 } }` kills the tool for the run
+(use case: a point-in-time backtest where live search would leak the
+present). The spend check rejects the first call (`0 + 1 > 0`). NOTE: in
+`mode :agentic`, that first refusal still trips the run-level budget
+backstop — a mid-loop `checkBeforeCall` violation force-ends the whole
+generation loop, not just the tool — so "disable a tool the model might
+reach for" is fail-closed: one attempt ends the run. Deny the tool via
+`uses` instead if the run should proceed without it.
 
 (`max_bytes`, `max_cost_usd` remain deferred — see Out of scope.)
 

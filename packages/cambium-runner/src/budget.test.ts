@@ -266,8 +266,13 @@ describe('parseBudget — fail-closed on malformed values', () => {
       .toThrow('[cambium] invalid budget max_tokens');
   })
 
-  it('throws on NaN per_tool max_calls (zero is not a positive integer)', () => {
-    expect(() => parseBudget({ budget: { per_tool: { search: { max_calls: 0 } } } }))
+  it('per_tool max_calls 0 is VALID and means "disabled"', () => {
+    const b = parseBudget({ budget: { per_tool: { search: { max_calls: 0 } } } })
+    expect(b.perTool['search'].max_calls).toBe(0)
+  })
+
+  it('throws on NaN per_tool max_calls', () => {
+    expect(() => parseBudget({ budget: { per_tool: { search: { max_calls: 'zero' } } } }))
       .toThrow('[cambium] invalid budget per_tool.search.max_calls');
   })
 

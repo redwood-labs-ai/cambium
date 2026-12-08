@@ -66,6 +66,30 @@ so it can never claim a re-ask that nothing backs.
 nothing to re-ask — the pre-#273 tail (deterministic `Repair` row + `validation` fail) stands, and
 `generateText` stays uncalled (DEC-009b pins).
 
+## Mechanical repair and repair-fragment merge (#312 + #314)
+
+The validate→repair loop used to spend one LLM call per attempt and fail one-character typos one at a
+time — a typo'd key (`technicalals` for required `technicals`) burned both repair attempts and killed
+the run. Two mechanical passes now run, in the same validate→repair loop, BEFORE any repair model call:
+
+- **Typo renames** (`mechanicalTypoRenames`): an AJV `additionalProperties` error (undeclared extra X)
+  and an AJV `required` error (declared-missing Y) at the same `instancePath` with Levenshtein(X, Y)
+  ≤ 2 and both keys ≥ 4 chars is a typo, not a semantic judgment. X is renamed to Y, re-validated in
+  place. Nothing is fabricated or deleted; anything the pass cannot prove safe falls through to the
+  LLM repair path unchanged.
+- **String→number/boolean coercion** (`mechanicalTypeCoercions`): a string that parses as a finite
+  number under `type: number`/`integer` (or the literal `"true"`/`"false"` under `type: boolean`) is
+  a quoting slip. Same discipline — re-validation decides, and `Number('')` is 0, so junk strings
+  fall through untouched.
+
+A repair that returns ONLY the fields it fixed — missing root `required` keys the pre-repair candidate
+carried — is provably a fragment, not a document. It is merged onto the candidate instead of replacing
+it (objects merge key-by-key, arrays and scalars replace), and the merged result re-validates. Fragment
+detection uses the schema's own `required` list.
+
+Both passes emit trace rows (`MechanicalRepair` + `ValidateAfterMechanicalRepair`; fragment merge via
+`RepairFragmentMerge`). No attempt is consumed by either pass. If the passes clear the candidate, the
+loop breaks before the first LLM repair — the repair call is never made.
 
 ## What repair sees, per failure class (RED-175)
 `handleRepair` takes an optional source bundle — `{ documents, groundingTextByKey, task }` — and only
@@ -126,7 +150,10 @@ Both grounding re-verifies now count before and after:
   `citations_after` = the same count on the repaired output. Fewer after ⇒ `deleted_by_repair: true`,
   `GroundingCheckAfterRepair.ok: false`, `finalOk = false`, step loop breaks.
 - **Field-values** — same pair as `values_before` / `values_after` on
-  `GroundingFieldValueCheckAfterRepair`, same hard fail.
+  `GroundingFieldValueCheckAfterRepair`, same hard fail. `values_before`/`values_after` count PASSED
+  (grounded) values — a repair that deleted exactly the values that failed the grounding check
+  (fabrications) is the fix working, not content loss. `total_before`/`total_after` carry the
+  ungrounded totals for observability.
 
 So `ok: true` with `totalChecked: 0` is no longer a report the framework emits: "all citations
 verified" and "there were no citations to verify" are now different runs. The run fails as
@@ -173,7 +200,7 @@ Author-facing declaration, allowed kwargs, and common mistakes: [[P - repair (mo
 `app/config/models.rb` may declare a `repair` slot:
 
 ```ruby
-default   "omlx:orinth-1.0-35b@q8_0"
+default   "omlx:ornith-1.5-35b"
 fast      "omlx:nvidia/nemotron-3-nano-4b"
 embedding "omlx:bge-small-en"
 repair    "omlx:nvidia/nemotron-3-nano-4b", max_tokens: 16000, temperature: 0   # floor, not a cap
@@ -191,7 +218,7 @@ What the slot carries, and what it refuses:
 | `effort` | Refused at parse time (`ModelAliasesBuilder::REPAIR_KWARGS` is a closed list). `effort` is Anthropic-only steering and the repair prompt says “No reasoning”; forwarding the gen's value to a non-Anthropic repair model is a silent no-op, which is its own bug. |
 | `fallbacks` | Refused. The gen's RED-421 chain names models chosen for the gen's job; a frontier fallback would send a janitorial pass to the expensive tier. The loop's next attempt is repair's retry. |
 
-**Scope: structural only, on purpose.** The slot is consulted at the two sites whose complaint is about *shape* — the `Validate` loop (`ValidateAfterRepair`) and `ValidateConsensusPass` — plus the `enrich` sub-gen's own validate/repair loop (its IR is a compiled gen IR, so the slot rides on `subIr`). The five semantic sites (Review, consensus disagreement, corrector feedback, grounding citations, grounding field-values) run on the gen's model.
+**Scope: structural only, on purpose.** The slot is consulted at the two sites whose complaint is about *shape* — the `Validate` loop (`ValidateAfterRepair`) and `ValidateConsensusPass` — plus the `enrich` sub-gen's own validate/repair loop (its IR is a compiled gen IR, so the slot rides on `subIr`). The six semantic sites (Review, consensus disagreement, corrector feedback, grounding citations, grounding field-values, **tool-result values** #274) run on the gen's model.
 
 That is not hedging about cost; it is a correctness gate. A semantic complaint is about *meaning* — a quote that isn't verbatim in the source, arithmetic that doesn't check — and repair is now handed the source for exactly those sites (RED-175, see § What repair sees, per failure class). Retrieval-and-verification over a 40-page filing is not a 4B-model job; the janitorial work is. Semantic repair therefore stays on the model the gen declared.
 

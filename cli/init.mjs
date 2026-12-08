@@ -14,7 +14,7 @@ const FRAMEWORK_ROOT = resolve(CLI_DIR, '..');
 // asserts these still match the versions Cambium resolves, so a bump here
 // that drifts from the runner fails the build instead of going stale.
 const SCAFFOLD_TYPEBOX = '0.34.49'; // == cambium-runner's @sinclair/typebox
-const SCAFFOLD_VITEST = '3.2.7';    // == root devDependencies.vitest
+const SCAFFOLD_VITEST = '4.1.12';    // == root devDependencies.vitest
 
 /** Cambium's own version, so a fresh scaffold depends on the CLI that made it. */
 function cambiumVersion() {

@@ -29,6 +29,44 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe('openaiCompatible — effort forwarding (#317)', () => {
+  const resp = () => stubFetch({ choices: [{ message: { content: 'hi' } }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } });
+  const p = () => openaiCompatible({ name: 'omlx', baseUrl: 'https://gw.example.com/' });
+
+  it('forwards effort as reasoning_effort on the single-shot body', async () => {
+    const get = resp();
+    await p().generateText({ model: 'glm', system: 's', prompt: 'u', effort: 'high' });
+    expect(body(get()).reasoning_effort).toBe('high');
+  });
+
+  it('omits reasoning_effort when no effort declared (byte-stable bodies)', async () => {
+    const get = resp();
+    await p().generateText({ model: 'glm', system: 's', prompt: 'u' });
+    expect(body(get()).reasoning_effort).toBeUndefined();
+  });
+
+  it('clamps xhigh/max to the wire ceiling of high', async () => {
+    let get = resp();
+    await p().generateText({ model: 'glm', system: 's', prompt: 'u', effort: 'xhigh' });
+    expect(body(get()).reasoning_effort).toBe('high');
+    get = resp();
+    await p().generateText({ model: 'glm', system: 's', prompt: 'u', effort: 'max' });
+    expect(body(get()).reasoning_effort).toBe('high');
+  });
+
+  it('forwards effort on the agentic (tools) body too', async () => {
+    const get = resp();
+    await p().generateWithTools({
+      model: 'glm',
+      system: 's',
+      messages: [{ role: 'user', content: 'u' }],
+      tools: [],
+      effort: 'medium',
+    } as any);
+    expect(body(get()).reasoning_effort).toBe('medium');
+  });
+});
+
 describe('openaiCompatible', () => {
   it('builds a /v1/chat/completions request with bearer auth and identity model name', async () => {
     const get = stubFetch({ choices: [{ message: { content: 'hi' } }], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } });

@@ -112,7 +112,7 @@ The `/v1/` prefix is locked from the first release. Breaking wire-format changes
 | `unknown_method` | 400 | gen exists, method does not |
 | `input_invalid` | 400 | malformed JSON, missing `gen` / `method`, oversize body |
 | `validation_failed` | 500 | schema validation exhausted after repair attempts |
-| `budget_exhausted` | 500 | `BudgetExceededError` caught by runGen |
+| `budget_exhausted` | 500 | `BudgetExceededError` caught by runGen. The response may carry a non-null `output` when the violation fired AFTER the model produced a final output that still validates against the contract — an unaudited artifact of a failed run, marked `trace.final.output_preserved: true`. Consumers MUST treat it as `ok: false`, never as a green run. |
 | `tool_dispatch_failed` | 400 | unknown tool, unknown action, security violation (pre-flight) |
 | `runner_error` | 500 | other runtime failures (document extraction, unexpected) |
 | `timeout` | 504 | `--run-timeout` deadline missed |

@@ -4,6 +4,12 @@
 // over the network. Re-vendoring upstream churn is a deliberate,
 // occasional act — see #201's change record, NON-GOALS.
 //
+// Omarchy is MIT-licensed: upstream LICENSE, Copyright (c) David
+// Heinemeier Hansson. The pinned commit was at first past the v4.0.2 tag
+// ("unreleased" at vendoring time); upstream has since tagged v4.5.0
+// through it. The pinned bytes are unchanged — re-vendoring newer
+// upstream remains out of scope per NON-GOALS.
+//
 // Loading choice (the one open question the ticket left to the
 // builder): everything below this header, including the file
 // extension's effect, is UNCHANGED from the pinned commit — not even a

@@ -54,6 +54,7 @@ import {
 import { findGenfileDir, resolveGenfileContracts, loadContractsFromGenfile } from './genfile.js';
 import { loadAppCorrectors } from './correctors/app-loader.js';
 import { builtinCorrectors, _getLegacyAppCorrectors } from './correctors/index.js';
+import { numbersEqual } from './correctors/tool_values.js';
 import type { CorrectorContext, CorrectorFn } from './correctors/types.js';
 import { builtinLogSinks, emitLogEvent, loadAppLogSinks, buildRunLogEvent, classifyRunOutcome } from './log/index.js';
 import type { LogSink, LogDestination } from './log/index.js';
@@ -62,6 +63,7 @@ import { mockOutputText } from './mock-output.js';
 import { deriveGroundingText } from './grounding-text.js';
 import { resolveAppRoot } from './app-root.js';
 import { resolveEngineDir, findEngineDirFromCwd } from './engine-root.js';
+import { mechanicalTypoRenames, mechanicalTypeCoercions, isRepairFragment, mergeFragment } from './mechanical-repair.js';
 
 // #195 DEC-005: name of the Genfile `runGenFromIr` checks for under an
 // explicit `opts.appRoot` before it's trusted as the tier-1 workspace.
@@ -460,6 +462,8 @@ export function makeGenerateWithTools(providerRegistry: ProviderRegistry, traceS
   // #228: cacheable head of the first user message. Same gate + flatten as
   // generateText — see foldCachedPrefixIntoMessages above.
   cachedPrefix?: string;
+  // A turn that may not call a tool. See GenerateWithToolsOpts.toolChoice.
+  toolChoice?: 'none';
 }): Promise<GenerateWithToolsResult & { modelUsed?: string }> {
   const documents = opts.documents ?? [];
 
@@ -550,11 +554,18 @@ export function makeGenerateWithTools(providerRegistry: ProviderRegistry, traceS
       ? opts.messages
       : foldCachedPrefixIntoMessages(opts.messages, rawPrefix);
 
+    // A turn that may not call a tool keeps its tools listed only where the
+    // provider can forbid the call. Everywhere else it sends no tools, which
+    // is what every such turn sent before `toolChoice` existed.
+    const keepToolsListed = opts.toolChoice === 'none' && provider.supportsToolChoiceNone === true;
+    const toolsForCall = opts.toolChoice === 'none' && !keepToolsListed ? [] : opts.tools;
+
     try {
       const result = await provider.generateWithTools({
         model: name,
         messages: messagesForCall,
-        tools: opts.tools,
+        tools: toolsForCall,
+        ...(keepToolsListed ? { toolChoice: 'none' as const } : {}),
         max_tokens: opts.max_tokens,
         temperature: opts.temperature,
         // #299: see the generateText forward above for the byte-identity
@@ -761,18 +772,79 @@ function stripThinkingTokens(text: string): string {
   return text.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
 }
 
-function extractJsonObject(text: string): any {
+export function extractJsonObject(text: string): any {
   // Strip thinking tokens first, then any non-JSON preamble.
   const cleaned = stripThinkingTokens(text);
 
-  // Try to find a top-level JSON object. Look for '{"' to skip stray braces in markdown/text.
-  let start = cleaned.indexOf('{"');
-  if (start === -1) start = cleaned.indexOf('{\n');
-  if (start === -1) start = cleaned.indexOf('{');
+  // Candidate start positions. The old heuristic preferred `{"` over `{\n`
+  // "to skip stray braces in markdown" — but that picks an INNER object
+  // whenever the top-level object is pretty-printed (`{\n  "ticker"...`),
+  // slicing from the first inner `{"` to the last `}` and guaranteeing a
+  // parse failure (Ornith-1.5-122B agentic run, 2026-11-03: the final
+  // output began `{\n  "ticker": "MU"` and died at line 19). Try every
+  // candidate in order of appearance; first parse that works wins.
+  const candidates: number[] = [];
+  for (const needle of ['{"', '{\n', '{']) {
+    const i = cleaned.indexOf(needle);
+    if (i !== -1 && !candidates.includes(i)) candidates.push(i);
+  }
+  candidates.sort((a, b) => a - b);
   const end = cleaned.lastIndexOf('}');
-  if (start === -1 || end === -1 || end <= start) throw new Error('No JSON object found in model output');
-  const slice = cleaned.slice(start, end + 1);
-  return JSON.parse(slice);
+  if (candidates.length === 0 || end === -1) throw new Error('No JSON object found in model output');
+
+  let firstErr: any;
+  for (const start of candidates) {
+    if (end <= start) continue;
+    const slice = cleaned.slice(start, end + 1);
+    try {
+      return JSON.parse(slice);
+    } catch (err: any) {
+      if (!firstErr) firstErr = err;
+      // Trailing commas before a closer are the most common LLM JSON defect —
+      // strict JSON.parse rejects them and the whole run dies at the parse
+      // gate. Retry the same slice with structural `,<ws>}` / `,<ws>]`
+      // commas stripped (string contents are never touched).
+      const lenient = stripStructuralTrailingCommas(slice);
+      if (lenient !== slice) {
+        try {
+          return JSON.parse(lenient);
+        } catch { /* next candidate */ }
+      }
+    }
+  }
+  throw firstErr ?? new Error('No JSON object found in model output');
+}
+
+/** Remove commas that sit immediately before a `}`/`]` at JSON structure
+ *  depth (string contents masked out). Returns the input unchanged when no
+ *  structural trailing comma exists. */
+function stripStructuralTrailingCommas(text: string): string {
+  const removals: number[] = [];
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (c === '\\') escaped = true;
+      else if (c === '"') inString = false;
+      continue;
+    }
+    if (c === '"') inString = true;
+    else if (c === ',') {
+      let j = i + 1;
+      while (j < text.length && /\s/.test(text[j])) j++;
+      if (text[j] === '}' || text[j] === ']') removals.push(i);
+    }
+  }
+  if (removals.length === 0) return text;
+  let out = '';
+  let prev = 0;
+  for (const r of removals) {
+    out += text.slice(prev, r);
+    prev = r + 1;
+  }
+  return out + text.slice(prev);
 }
 
 // ── runGen: programmatic library entry point (RED-243) ────────────────
@@ -862,7 +934,7 @@ export interface RunGenOptions {
    *  over `CAMBIUM_SESSION_ID`. Defaults to auto-generated. */
   sessionId?: string;
   /** RED-299: Per-`runGen` corrector map. Merged over framework
-   *  built-ins (`math`, `dates`, `currency`, `citations`) — entries
+   *  built-ins (`builtinCorrectors`) — entries
    *  here override built-ins by name, same precedence rule as
    *  pre-RED-299 `registerAppCorrectors`. Prefer this over the
    *  deprecated global register path: isolation between concurrent
@@ -961,6 +1033,155 @@ class BudgetExceededError extends Error {
   constructor(public violation: any) {
     super(`Budget exceeded: ${violation.message}`);
   }
+}
+
+// ── #274: the tool-result grounding corpus ────────────────────────────
+
+/**
+ * Collect every number the run's tools returned, from the `AgenticTurn` rows.
+ *
+ * DEC-004: a result contributes iff `meta.output !== undefined`. That single
+ * rule separates the three cases without a policy check, because the shapes
+ * already do it — a successful dispatch carries `meta: { tool, operation, input,
+ * output }` (`handleToolCall`), a failed call carries `meta: { tool, input }`,
+ * and a RED-184 exact-duplicate carries `meta: { tool, input, duplicate: true }`
+ * with its echo under `previous_result` as a string. Only successes are data.
+ *
+ * Also builds the labelled scalar index DEC-007 hands to the repair pass: the
+ * checker compared against these numbers, so repair is shown exactly those
+ * rather than 229 KB of raw tool output — which matters more here than
+ * elsewhere because agentic repair cannot ride the prompt cache (#232), so
+ * every evidence byte is a fresh read.
+ */
+/** DEC-007: upper bound on the tool-result evidence handed to a repair prompt. */
+/** SEC-F5: recursion ceiling for the tool-result walk. */
+export const MAX_TOOL_WALK_DEPTH = 512;
+
+export const MAX_TOOL_EVIDENCE_CHARS = 60000;
+
+export function collectToolNumbers(traceSteps: any[]): {
+  numbers: number[];
+  evidence: string;
+  stats: { dispatched: number; successful: number; failed: number; observed: number };
+} {
+  const numbers: number[] = [];
+  const lines: string[] = [];
+  const stats = { dispatched: 0, successful: 0, failed: 0, observed: 0 };
+  // DEC-007 (AUD-F2): the repair evidence is capped so a tool returning a huge
+  // numeric array (the ticket cites 229 KB of tool results in one turn) can't
+  // blow the repair prompt up on every attempt. The cap bounds the EVIDENCE
+  // TEXT ONLY — `numbers` stays complete on purpose: truncating the corpus
+  // would report grounded values as ungrounded, and a false failure here buys
+  // a repair that can hard-fail the run. Cost is what's bounded, not truth.
+  let evidenceChars = 0;
+  let evidenceTruncated = false;
+
+  // SEC-F5: `collectToolNumbers` is called outside any try, so an unbounded
+  // recursion here takes the whole run down with an opaque RangeError instead
+  // of emitting a trace row. A 20 000-deep tool result parses fine — JSON.parse
+  // handles it — and then kills the run. Degrade instead of crash: past the cap
+  // the branch is skipped and counted, which can only under-report the corpus
+  // (never invent a value).
+  const walk = (
+    node: any,
+    path: string,
+    onLeaf: (n: number, leafPath: string) => void,
+    depth = 0,
+  ): void => {
+    if (node == null) return;
+    if (depth > MAX_TOOL_WALK_DEPTH) {
+      stats.observed++;
+      return;
+    }
+    if (typeof node === 'number') {
+      if (Number.isFinite(node)) onLeaf(node, path);
+      return;
+    }
+    if (Array.isArray(node)) {
+      node.forEach((v, i) => walk(v, `${path}[${i}]`, onLeaf, depth + 1));
+      return;
+    }
+    if (typeof node === 'object') {
+      for (const key of Object.keys(node)) {
+        walk(node[key], path ? `${path}.${key}` : key, onLeaf, depth + 1);
+      }
+    }
+    // Strings are deliberately not collected: DEC-002 verifies numbers only.
+  };
+
+  for (const ts of traceSteps ?? []) {
+    if (ts?.type !== 'AgenticTurn') continue;
+    for (const r of ts.meta?.results ?? []) {
+      stats.observed++;
+      // A RED-184 duplicate is answered from memory and never dispatches — that
+      // is the guard's whole point — so it must not be counted as one.
+      if (r?.duplicate) continue;
+      stats.dispatched++;
+      if (r?.output === undefined) { stats.failed++; continue; }
+      stats.successful++;
+
+      const tool = String(r.tool ?? 'tool');
+      const inputPreview = JSON.stringify(r.input ?? {}).slice(0, 200);
+      const found: string[] = [];
+      walk(r.output, '', (n, leafPath) => {
+        numbers.push(n);
+        found.push(`${leafPath}: ${n}`);
+      });
+      if (found.length > 0) {
+        // Budget the line itself, not just the count of lines: one tool call can
+        // return tens of thousands of leaves, and gating only on "have already hit
+        // the cap" would let a single oversized line through in full.
+        const remaining = MAX_TOOL_EVIDENCE_CHARS - evidenceChars;
+        if (remaining <= 0) {
+          evidenceTruncated = true;
+        } else {
+          let line = `- ${tool}(${inputPreview}) \u2192 ${found.join(', ')}`;
+          if (line.length > remaining) {
+            line = line.slice(0, remaining);
+            evidenceTruncated = true;
+          }
+          lines.push(line);
+          evidenceChars += line.length;
+        }
+      }
+    }
+  }
+
+  if (evidenceTruncated) lines.push('\u2026(truncated)');
+
+  return { numbers, evidence: lines.join('\n'), stats };
+}
+
+/**
+ * DEC-014: does a tool's declared `outputSchema` have any numeric-typed property?
+ *
+ * Every tool must declare one (`ToolRegistry.loadFromDir` throws otherwise), so
+ * groundability is statically knowable per tool — which is what turns AUD-001's
+ * silent vacuity into an actionable statement instead of a skip nobody can act
+ * on. Diagnostics: a missing schema degrades to "not groundable", never a throw.
+ */
+export function schemaHasNumericLeaf(schema: any): boolean {
+  if (schema == null || typeof schema !== 'object') return false;
+  if (Array.isArray(schema)) return schema.some(schemaHasNumericLeaf);
+
+  const t = schema.type;
+  if (typeof t === 'string' && (t === 'number' || t === 'integer')) return true;
+  if (Array.isArray(t) && t.some((x: any) => x === 'number' || x === 'integer')) return true;
+
+  // Composed schemas.
+  for (const combinator of ['anyOf', 'oneOf', 'allOf']) {
+    const branch = schema[combinator];
+    if (Array.isArray(branch) && branch.some(schemaHasNumericLeaf)) return true;
+  }
+
+  if (schema.properties && typeof schema.properties === 'object') {
+    for (const key of Object.keys(schema.properties)) {
+      if (schemaHasNumericLeaf(schema.properties[key])) return true;
+    }
+  }
+  if (schema.items) return schemaHasNumericLeaf(schema.items);
+
+  return false;
 }
 
 export async function runGen(opts: RunGenOptions): Promise<RunGenResult> {
@@ -1193,7 +1414,7 @@ export async function runGen(opts: RunGenOptions): Promise<RunGenResult> {
 
   // ── Build per-`runGen` corrector map (RED-275, RED-287, RED-299) ─────
   // Precedence (low → high; later entries win on name collision):
-  //   1. Framework built-ins (math, dates, currency, citations)
+  //   1. Framework built-ins (math, dates, currency, citations, field_values, tool_values)
   //   2. Legacy registerAppCorrectors map (deprecated back-compat)
   //   3. opts.correctors — the new blessed path for engine-mode hosts
   //      AND how the CLI ships app-mode correctors since RED-299
@@ -1398,7 +1619,16 @@ export async function runGen(opts: RunGenOptions): Promise<RunGenResult> {
   const groundingVerifyContext = (): CorrectorContext => ({
     document: getGroundingDocument(ir, groundingTextByKey),
     ...(derivedGroundingText !== undefined ? { derivedDocument: derivedGroundingText } : {}),
+    schema,
   });
+  // Floor for value-level grounding verification, aimed squarely at the
+  // bare-ticker case: a filing-grounded gen invoked without a filing gets a
+  // document that is just the ticker symbol (a handful of characters). No
+  // substantive field value can be grounded in that, so checking against it
+  // manufactures failures (see the field_values branch in step 5b). Kept
+  // deliberately small — a genuine, if short, grounding document (a sentence
+  // or two) must still be verified.
+  const MIN_GROUNDED_DOC_CHARS = 32;
   // DEC-008: no new step type. The four grounding steps carry the format
   // and whether a view was actually derived (invalid JSON derives nothing
   // and is never a run failure). Absent entirely when no format is set, so
@@ -1629,6 +1859,28 @@ export async function runGen(opts: RunGenOptions): Promise<RunGenResult> {
     budgetTrack(repair.result);
   }
 
+  // Budget-rescue stash: the parsed candidate from the latest Generate /
+  // validate stage, visible to the BudgetExceededError catch below. A budget
+  // violation that fires AFTER the model already produced its final output
+  // used to discard that output outright — three zach-stocks container runs
+  // (duration 1001s/900s, 928s/900s) wrote complete 11-13k-char analyses as
+  // `null`. The budget gate exists to stop SPENDING, not to destroy finished
+  // work: on violation the run still fails (ok:false, failureKind 'budget',
+  // exit 1), but if the candidate validates against the contract with NO
+  // further model calls, the output is preserved for inspection. It skips
+  // correctors and grounding checks, so a preserved output is contract-valid
+  // but not value-audited — consumers must treat it as a failed run's
+  // artifact, never as a green run.
+  let postGenerateCandidate: any = null;
+
+  // #274: the corpus for `grounded_in_tools` — every number the run's own tools
+  // returned, plus the labelled index the repair pass is handed (DEC-007).
+  // Populated only in the agentic branch, and only when the gen declares the
+  // primitive, so a gen that does not use it pays nothing.
+  let toolNumbers: number[] = [];
+  let toolEvidence = '';
+  let toolDispatchStats = { dispatched: 0, successful: 0, failed: 0, observed: 0 };
+
   // Wrap the orchestration so BudgetExceededError thrown from budgetTrack
   // unwinds cleanly into a `{ ok: false, ... }` result. Other exceptions
   // propagate to the caller (CLI main() rethrows after stack-trace logging).
@@ -1758,6 +2010,12 @@ export async function runGen(opts: RunGenOptions): Promise<RunGenResult> {
         { documents, groundingTextByKey },
       );
 
+      // Stash BEFORE the traceSteps walk: the final-output turn is
+      // budgetTracked there, so the duration/spend violation that this stash
+      // rescues from fires before any later line could run (the real
+      // container failures all died in exactly this walk).
+      postGenerateCandidate = agenticResult.parsed ?? null;
+
       trace.steps.push(agenticResult.result);
       for (const ts of agenticResult.traceSteps) {
         trace.steps.push(ts);
@@ -1768,16 +2026,30 @@ export async function runGen(opts: RunGenOptions): Promise<RunGenResult> {
         (ts: any) => ts.type === 'ReaskForJson',
       );
 
+      // #274 STEP-005: build the grounding corpus from the tool results this run
+      // actually produced. DEC-004: a result contributes iff `meta.output` is
+      // present — failed calls (`meta: { tool, input }`) and RED-184 duplicates
+      // (`meta: { tool, input, duplicate }`) structurally omit it, so they are
+      // excluded by the same rule rather than by a policy check.
+      if (ir.policies?.tool_grounding) {
+        const collected = collectToolNumbers(agenticResult.traceSteps);
+        toolNumbers = collected.numbers;
+        toolEvidence = collected.evidence;
+        toolDispatchStats = collected.stats;
+      }
+
       raw = agenticResult.raw;
       parsed = agenticResult.parsed;
     } else if (ir.mode === 'decision') {
       const gen = await handleDecisionGenerate(step, ir, schema, decide, { documents });
+      postGenerateCandidate = gen.parsed ?? null;
       trace.steps.push(gen.result);
       budgetTrack(gen.result);
       raw = gen.raw;
       parsed = gen.parsed;
     } else {
       const gen = await handleGenerate(step, ir, schema, generateText, extractJsonObject, { documents, groundingTextByKey });
+      postGenerateCandidate = gen.parsed ?? null;
       trace.steps.push(gen.result);
       budgetTrack(gen.result);
       raw = gen.raw;
@@ -1808,7 +2080,7 @@ export async function runGen(opts: RunGenOptions): Promise<RunGenResult> {
     // `Repair` step that is provably absent (the no-data path never calls
     // `handleRepair`). Reset to 'repair' at the repair site so a later
     // genuine repair re-validates under its own name.
-    let lastCandidateFrom: 'generate' | 'repair' | 'reask' = 'generate';
+    let lastCandidateFrom: 'generate' | 'repair' | 'reask' | 'mechanical' = 'generate';
 
     for (let attempt = 0; attempt < 1 + repairPolicy.maxAttempts; attempt++) {
       const vResult = handleValidate(
@@ -1936,6 +2208,30 @@ export async function runGen(opts: RunGenOptions): Promise<RunGenResult> {
 
       trace.steps.push(vResult);
 
+      // Mechanical repair before paying for an LLM repair: a misspelled
+      // object key (undeclared extra X, declared-and-missing Y, near-miss
+      // spelling) is a typo, not a semantic judgment. Rename and re-validate
+      // in place; whatever remains goes to the LLM repair path unchanged.
+      // Live on AAPL run_20261104_150117_f20c11: `technicalals` for
+      // `technicals` burned both repair attempts and killed the run.
+      // Same for stringified numbers under a `type: number` schema — live
+      // on MP run_20261104_165552_307596, where repair 2 re-emitted every
+      // number as a string and burned the last attempt.
+      const mech = mechanicalTypoRenames(parsed, errors);
+      if (mech.renames.length > 0) parsed = mech.output;
+      const coerce = mechanicalTypeCoercions(parsed, errors);
+      if (coerce.coercions.length > 0) parsed = coerce.output;
+      if (mech.renames.length > 0 || coerce.coercions.length > 0) {
+        raw = JSON.stringify(parsed, null, 2);
+        lastCandidateFrom = 'mechanical';
+        trace.steps.push({ type: 'MechanicalRepair', ok: true, meta: { renames: mech.renames, coercions: coerce.coercions } });
+        const mechV = handleValidate(parsed, validate, 'ValidateAfterMechanicalRepair');
+        trace.steps.push(mechV);
+        ok = mechV.ok;
+        errors = mechV.errors ?? [];
+        if (ok) break;
+      }
+
       // Don't repair after last attempt
       if (attempt >= repairPolicy.maxAttempts) break;
 
@@ -1943,6 +2239,7 @@ export async function runGen(opts: RunGenOptions): Promise<RunGenResult> {
       // repair slot runs it when declared. Semantic sites below stay on the
       // gen's model — their complaint is about meaning, and answering it needs
       // the source in the prompt (RED-175).
+      const preRepairParsed = parsed;
       const repair = await handleRepair(
         raw, errors, schema, ir, attempt + 1, generateText, extractJsonObject, ir.repairModel,
       );
@@ -1952,8 +2249,19 @@ export async function runGen(opts: RunGenOptions): Promise<RunGenResult> {
         ceilingHit = repair.result.meta.output_ceiling;
         break;
       }
-      raw = repair.raw;
-      parsed = repair.parsed;
+      // A repair that returns only the fields it fixed — missing root
+      // `required` keys the pre-repair candidate had — is provably a
+      // fragment, not a document. Live on MP run_20261104_165552_307596:
+      // repair 1 returned just `{"one_off_items": [...]}` and the wholesale
+      // swap destroyed 20 required keys. Overlay the fragment instead.
+      if (repair.parsed && isRepairFragment(preRepairParsed, repair.parsed, schema)) {
+        parsed = mergeFragment(preRepairParsed, repair.parsed);
+        raw = JSON.stringify(parsed, null, 2);
+        trace.steps.push({ type: 'RepairFragmentMerge', ok: true, meta: { attempt: attempt + 1 } });
+      } else {
+        raw = repair.raw;
+        parsed = repair.parsed;
+      }
       lastCandidateFrom = 'repair';
     }
 
@@ -1966,6 +2274,11 @@ export async function runGen(opts: RunGenOptions): Promise<RunGenResult> {
       finalOk = false;
       break;
     }
+
+    // The candidate has passed AJV — refresh the rescue stash so a later
+    // repair-phase violation (compound review, grounding) rescues the
+    // validated candidate rather than the raw generate output.
+    postGenerateCandidate = parsed;
 
     // 3. Compound constraints (review / consistency)
     const constraints = ir.policies?.constraints ?? {};
@@ -2526,6 +2839,30 @@ export async function runGen(opts: RunGenOptions): Promise<RunGenResult> {
     // 5b. RED-392: Field-values verification (when grounded_in verify: :field_values)
     if (grounding?.verify === 'field_values') {
       const fvContext: CorrectorContext = groundingVerifyContext();
+      // A grounding document shorter than this cannot contain ANY substantive
+      // field value, so every check against it fails by construction. This is
+      // not a contract violation: the gen contract for a filing-grounded gen
+      // with a bare ticker (NTDOY-style degradation, and zach-stocks' own gen
+      // comment) is that the filing blocks are OMITTED and the verification
+      // checks nothing. When the model populates them anyway, failing 27
+      // values against a 3-character document buys two full repair
+      // generations and a `deleted_by_repair` hard-fail — the run dies for
+      // an ungroundable input rather than degrading. Skip the value-level
+      // verification instead; the GroundingMissing pre-flight above still
+      // catches a truly absent document.
+      const fvDocChars = String(fvContext.document ?? '').trim().length;
+      if (fvDocChars < MIN_GROUNDED_DOC_CHARS) {
+        trace.steps.push({
+          type: 'GroundingFieldValueCheck',
+          ok: true,
+          meta: {
+            skipped: 'no substantive grounding document',
+            doc_chars: fvDocChars,
+            min_doc_chars: MIN_GROUNDED_DOC_CHARS,
+            passed: 0, failed: 0, skipped_values: 0, totalChecked: 0, details: [],
+          },
+        });
+      } else {
       const gf = grounding as { fields?: string[] };
       if (Array.isArray(gf.fields) && gf.fields.length > 0) {
         fvContext.fields = gf.fields.map(String);
@@ -2571,16 +2908,67 @@ export async function runGen(opts: RunGenOptions): Promise<RunGenResult> {
           if (revalidate.ok) {
             parsed = repair.parsed;
             trace.steps.push(revalidate);
+            // GR-1: a grounding repair re-emits the WHOLE output, so fields a
+            // deterministic corrector added to the pre-repair bytes (phase,
+            // candidate_status, gate_version — live on NTDOY, 2026-11-03) are
+            // gone unless every corrector re-runs on the repaired bytes. Same
+            // invariant as #214's CorrectReverifyEarlier at the corrector-repair
+            // site: an accepted repair re-verifies ALL correctors, not just the
+            // one that triggered it. Verification-only: mutations apply, no LLM
+            // repair is re-entered here. `field_values` is skipped in this loop
+            // — its guarded rerun below is the deletion guard (RED-398).
+            //
+            // #327-1: a mutation that ships from here used to reach the
+            // field_values rerun without an AJV re-check. Deterministic
+            // correctors are safe-by-construction on prior bytes, but the
+            // repaired bytes are NEW — revalidate on mutation, same contract
+            // as the main corrector loop's ValidateAfterCorrect. Reuses that
+            // step type (same semantic, no new trace vocabulary). Fail-closed:
+            // schema-broken bytes never ship, matching correctorSchemaBroke.
+            let reverifySchemaBroke = false;
+            for (const decl of correctorDecls) {
+              if (decl.name === 'field_values') continue;
+              const reverify = handleCorrect(parsed, [decl.name], fvContext, correctors);
+              if (reverify.meta?.corrected) {
+                parsed = reverify.output ?? parsed;
+                const revalidate = handleValidate(parsed, validate, 'ValidateAfterCorrect');
+                if (!revalidate.ok) {
+                  trace.steps.push(revalidate);
+                  reverifySchemaBroke = true;
+                  break;
+                }
+              }
+              trace.steps.push({
+                type: 'CorrectReverifyAfterGroundingRepair',
+                ok: true,
+                id: `correct_reverify_after_grounding_repair_${decl.name}`,
+                meta: {
+                  corrector: decl.name,
+                  corrected: reverify.meta?.corrected ?? false,
+                  issues: reverify.meta?.issues ?? [],
+                },
+              });
+            }
+            if (reverifySchemaBroke) {
+              finalOk = false;
+              break;
+            }
             // RED-398: re-verify field-values after repair, before accepting output.
             // RED-175: same deletion guard as the citations path — a repaired
-            // output that carries fewer grounded values than the one we started
-            // from lost content instead of correcting it.
-            const valuesBefore = fieldValuesResult?.totalChecked ?? 0;
+            // output that carries fewer GROUNDED values than the one we started
+            // from lost content instead of correcting it. Count PASSED values,
+            // not totalChecked: values that FAILED the grounding check are
+            // fabrications, and a repair that drops them is the fix working
+            // (live on AAPL, 2026-11-04: the repair deleted exactly the 8
+            // ungrounded guidance fields, kept all 15 grounded ones, and the
+            // old totalChecked guard killed a fully valid output as
+            // deleted_by_repair).
+            const groundedBefore = fieldValuesResult?.passed?.length ?? 0;
             const fvRerun = handleCorrect(parsed, ['field_values'], fvContext, correctors);
             const fvRerunResult = fvRerun.meta?.fieldValuesResult;
             const fvStillErrors = (fvRerun.meta?.issues ?? []).filter((i: any) => i.severity === 'error');
-            const valuesAfter = fvRerunResult?.totalChecked ?? 0;
-            const valuesDeleted = valuesAfter < valuesBefore;
+            const groundedAfter = fvRerunResult?.passed?.length ?? 0;
+            const valuesDeleted = groundedAfter < groundedBefore;
             trace.steps.push({
               ...fvRerun,
               type: 'GroundingFieldValueCheckAfterRepair',
@@ -2589,13 +2977,15 @@ export async function runGen(opts: RunGenOptions): Promise<RunGenResult> {
               meta: {
                 ...fvRerun.meta,
                 ...groundingFormatMeta,
-                values_before: valuesBefore,
-                values_after: valuesAfter,
+                values_before: groundedBefore,
+                values_after: groundedAfter,
+                total_before: fieldValuesResult?.totalChecked ?? 0,
+                total_after: fvRerunResult?.totalChecked ?? 0,
                 deleted_by_repair: valuesDeleted,
                 passed: fvRerunResult?.passed?.length ?? 0,
                 failed: fvRerunResult?.failed?.length ?? 0,
                 skipped: fvRerunResult?.skipped?.length ?? 0,
-                totalChecked: valuesAfter,
+                totalChecked: fvRerunResult?.totalChecked ?? 0,
                 details: fvRerunResult?.failed ?? [],
               },
             });
@@ -2605,6 +2995,281 @@ export async function runGen(opts: RunGenOptions): Promise<RunGenResult> {
             }
           } else {
             trace.steps.push(revalidate);
+          }
+        }
+      }
+      } // end substantive-document branch
+    }
+
+    // 5c. #274: Tool-values verification (`grounded_in_tools`).
+    //
+    // Mirrors 5b's structure gate for gate: check, one semantic repair on the
+    // gen's model, AJV revalidation, every declared corrector re-verifying the
+    // repaired bytes, then a guarded rerun whose deletion guard fails the run.
+    // The haystack is the run's own tool results rather than a grounding
+    // document, so this sits beside 5b rather than inside it — a gen may declare
+    // either, both, or neither, independently.
+    const toolGrounding = ir.policies?.tool_grounding as { fields?: string[] } | undefined;
+    if (toolGrounding) {
+      // AUD-F3: `compile.rb` already refuses this combination, but the IR is a
+      // distributable artifact (#195) and a hand-built or hand-edited one never
+      // passes through the compiler. Without this, a non-agentic gen carrying
+      // `tool_grounding` dispatches no tools, finds an empty corpus, and reports
+      // a vacuous green skip — a promise that doesn't hold. Closed IRs refuse
+      // malformed input rather than guess (see `ir-artifact.ts#assertGenIr`).
+      if (ir.mode !== 'agentic') {
+        throw new Error(
+          `grounded_in_tools requires mode :agentic, but this IR declares ` +
+            `policies.tool_grounding on mode '${ir.mode ?? 'standard'}'. ` +
+            `Recompile from source — a hand-built IR cannot carry this primitive.`,
+        );
+      }
+
+      // AUD-006: the SAME base 5b uses. Item 4's re-verify loop hands this
+      // context to the gen's *declared* correctors, and a bare literal would
+      // starve them of the grounding document — `runCorrectorPipeline` turns a
+      // resulting throw into an error issue that is logged without failing the
+      // run, a silent divergence from the main loop's view.
+      const tgContext: CorrectorContext = { ...groundingVerifyContext() };
+      tgContext.toolNumbers = toolNumbers;
+      const tgf = toolGrounding as { fields?: string[] };
+      if (Array.isArray(tgf.fields) && tgf.fields.length > 0) {
+        tgContext.fields = tgf.fields.map(String);
+      }
+
+      // DEC-014: which tools that actually dispatched can ground at all. Every
+      // tool must declare an outputSchema, so this is known without running
+      // anything. Diagnostics — a missing entry degrades, never throws.
+      const dispatchedNames = new Set<string>();
+      for (const ts of trace.steps) {
+        if (ts?.type !== 'AgenticTurn') continue;
+        for (const r of ts.meta?.results ?? []) {
+          if (r?.tool) dispatchedNames.add(String(r.tool));
+        }
+      }
+      const groundableTools: string[] = [];
+      const nonGroundableTools: string[] = [];
+      for (const name of [...dispatchedNames].sort()) {
+        let def: any;
+        try { def = toolRegistry.get(name); } catch { def = undefined; }
+        if (def && schemaHasNumericLeaf(def.outputSchema)) groundableTools.push(name);
+        else nonGroundableTools.push(name);
+      }
+      const toolGroundingMeta = {
+        groundable_tools: groundableTools,
+        non_groundable_tools: nonGroundableTools,
+      };
+
+      // DEC-011: an empty corpus is three different situations, and one
+      // `tool_calls: 0` cannot represent them. Naming which one is the whole
+      // point — a skip must not be able to masquerade as "no tools were called".
+      let skipReason: string | null = null;
+      if (toolDispatchStats.dispatched === 0 && toolDispatchStats.successful === 0) {
+        skipReason = 'no tool calls';
+      } else if (toolDispatchStats.successful === 0) {
+        skipReason = 'no successful tool calls';
+      } else if (toolNumbers.length === 0) {
+        skipReason = 'tool results contained no numeric values';
+      }
+
+      if (skipReason) {
+        // SEC-F2: total tool failure is NOT a pass. A gen that declared
+        // `grounded_in_tools` asked not to ship unverified numbers, and a run
+        // whose every dispatch failed is precisely when the model has no data
+        // and invents the most. The other two skip reasons stay green: nothing
+        // was dispatched, or the tools answered with prose (DEC-002 verifies
+        // numbers only) — neither is a dispatch failure.
+        const tgAllDispatchesFailed = skipReason === 'no successful tool calls';
+        trace.steps.push({
+          type: 'GroundingToolValueCheck',
+          ok: !tgAllDispatchesFailed,
+          meta: {
+            ...toolGroundingMeta,
+            skipped: skipReason,
+            tool_calls: toolDispatchStats.dispatched,
+            failed_calls: toolDispatchStats.failed,
+            results_observed: toolDispatchStats.observed,
+            corpus_numbers: 0,
+            passed: 0, failed: 0, skipped_values: 0, totalChecked: 0, details: [],
+          },
+        });
+        // The `break` is load-bearing: `finalOk = true` runs unconditionally
+        // after this block, so setting the flag alone is a silent no-op. Same
+        // shape as the deletion and unhealed-value guards below.
+        if (tgAllDispatchesFailed) {
+          finalOk = false;
+          break;
+        }
+      } else {
+        const tgResult = handleCorrect(parsed, ['tool_values'], tgContext, correctors);
+        const toolValuesResult = tgResult.meta?.toolValuesResult;
+        const tgIssues = tgResult.meta?.issues ?? [];
+
+        trace.steps.push({
+          ...tgResult,
+          type: 'GroundingToolValueCheck',
+          ok: toolValuesResult
+            ? toolValuesResult.allValid
+            : !tgIssues.some((i: any) => i.severity === 'error'),
+          meta: {
+            ...tgResult.meta,
+            ...toolGroundingMeta,
+            tool_calls: toolDispatchStats.dispatched,
+            corpus_numbers: toolNumbers.length,
+            passed: toolValuesResult?.passed?.length ?? 0,
+            failed: toolValuesResult?.failed?.length ?? 0,
+            skipped: toolValuesResult?.skipped?.length ?? 0,
+            totalChecked: toolValuesResult?.totalChecked ?? 0,
+            details: toolValuesResult?.failed ?? [],
+          },
+        });
+
+        const tgErrors = tgIssues.filter((i: any) => i.severity === 'error');
+        if (tgErrors.length > 0) {
+          const repairErrors = tgErrors.map((i: any) => ({
+            message: `Tool grounding: ${i.message}`,
+            instancePath: i.path,
+          }));
+          // Semantic site: the gen's model, not `ir.repairModel` (RED-176).
+          // DEC-007: repair sees the labelled scalar index, in the uncached tail
+          // — agentic repair cannot ride the prompt cache anyway (#232).
+          const repair = await handleRepair(
+            JSON.stringify(parsed, null, 2), repairErrors, schema, ir,
+            maxRepairAttempts + 1, generateText, extractJsonObject, ir.model,
+            { documents, groundingTextByKey, task: step.prompt, toolEvidence },
+          );
+          pushRepairStep(repair);
+
+          if (repair.parsed) {
+            const tgRevalidate = handleValidate(repair.parsed, validate, 'ValidateAfterGroundingValues');
+            if (tgRevalidate.ok) {
+              parsed = repair.parsed;
+              trace.steps.push({ ...tgRevalidate, meta: { ...tgRevalidate.meta, subject: 'tool_values' } });
+
+              // GR-1 / #327: a grounding repair re-emits the WHOLE output, so
+              // every declared corrector re-verifies the repaired bytes. Same
+              // loop as 5b, including its fail-closed AJV re-check.
+              let tgReverifyBroke = false;
+              for (const decl of correctorDecls) {
+                if (decl.name === 'tool_values' || decl.name === 'field_values') continue;
+                const reverify = handleCorrect(parsed, [decl.name], tgContext, correctors);
+                if (reverify.meta?.corrected) {
+                  parsed = reverify.output ?? parsed;
+                  const rv = handleValidate(parsed, validate, 'ValidateAfterCorrect');
+                  if (!rv.ok) {
+                    trace.steps.push(rv);
+                    tgReverifyBroke = true;
+                    break;
+                  }
+                }
+                trace.steps.push({
+                  type: 'CorrectReverifyAfterGroundingRepair',
+                  ok: true,
+                  id: `correct_reverify_after_grounding_repair_${decl.name}`,
+                  meta: {
+                    corrector: decl.name,
+                    corrected: reverify.meta?.corrected ?? false,
+                    issues: reverify.meta?.issues ?? [],
+                  },
+                });
+              }
+              if (tgReverifyBroke) {
+                finalOk = false;
+                break;
+              }
+
+              // RED-175 / RED-398 deletion guard: count PASSED values. A value
+              // that FAILED was a fabrication, so a repair that drops one is the
+              // fix working — only losing a grounded value is deletion.
+              const groundedBefore = toolValuesResult?.passed?.length ?? 0;
+              const tgRerun = handleCorrect(parsed, ['tool_values'], tgContext, correctors);
+              const tgRerunResult = tgRerun.meta?.toolValuesResult;
+              const groundedAfter = tgRerunResult?.passed?.length ?? 0;
+              const tgStillErrors = (tgRerun.meta?.issues ?? []).filter(
+                (i: any) => i.severity === 'error',
+              );
+              // SEC-F4: compare (path, value) MEMBERSHIP, not counts. A count
+              // comparison is defeated by any repair that preserves the total —
+              // swapping two grounded values between fields, or dropping one
+              // grounded field and adding a different grounded one. The
+              // corrector checks set membership, so identity and placement are
+              // what "deleted" has to mean here. Mirrors field_values' shape;
+              // the count is still reported for observability.
+              const tgBeforePairs = new Map<string, number>();
+              for (const it of toolValuesResult?.passed ?? []) {
+                tgBeforePairs.set(String(it.path), it.value);
+              }
+              const tgAfterPairs = new Map<string, number>();
+              for (const it of tgRerunResult?.passed ?? []) {
+                tgAfterPairs.set(String(it.path), it.value);
+              }
+              let tgLostPair = false;
+              for (const [path, value] of tgBeforePairs) {
+                const after = tgAfterPairs.get(path);
+                if (after === undefined || !numbersEqual(after, value)) { tgLostPair = true; break; }
+              }
+              const tgValuesDeleted = tgLostPair || groundedAfter < groundedBefore;
+              trace.steps.push({
+                ...tgRerun,
+                type: 'GroundingToolValueCheckAfterRepair',
+                // SEC-F1: a THROWN corrector yields no `toolValuesResult` at
+                // all — `runCorrectorPipeline` synthesises an error issue
+                // instead. `: true` there greened the row for a check that
+                // never ran, and the run gate below read `?? 0` and stayed
+                // blind too. 5b guards this with `fvStillErrors`; 5c had
+                // dropped that term when the block was copied.
+                ok: tgValuesDeleted ? false
+                  : (tgRerunResult
+                      ? tgRerunResult.allValid
+                      : tgStillErrors.length === 0),
+                meta: {
+                  ...tgRerun.meta,
+                  ...toolGroundingMeta,
+                  values_before: groundedBefore,
+                  values_after: groundedAfter,
+                  deleted_by_repair: tgValuesDeleted,
+                  passed: tgRerunResult?.passed?.length ?? 0,
+                  failed: tgRerunResult?.failed?.length ?? 0,
+                  skipped: tgRerunResult?.skipped?.length ?? 0,
+                  totalChecked: tgRerunResult?.totalChecked ?? 0,
+                  details: tgRerunResult?.failed ?? [],
+                },
+              });
+              if (tgValuesDeleted) {
+                finalOk = false;
+                break;
+              }
+
+              // #274 DEV-001: an UNHEALED failure fails the run too, unlike the
+              // citation / field-value sites, which accept after one repair.
+              // Stricter on purpose: a tool result is a structured scalar, so
+              // exact comparison is meaningful here in a way it never is for
+              // freeform prose — the verifier is only as weak as the source
+              // forces it to be, and a structured source does not force weakness.
+              // Accepting anyway would ship the exact bug #274 was filed for.
+              if ((tgRerunResult?.failed?.length ?? 0) > 0
+                  // SEC-F1: no result AND error issues = the verifier never
+                  // ran. That is not "passed"; it is unverified, and this is
+                  // the site that promises unverified numbers do not ship.
+                  || (!tgRerunResult && tgStillErrors.length > 0)) {
+                finalOk = false;
+                break;
+              }
+            } else {
+              // AUD-F1b: the repair's output is schema-invalid, so `parsed` still
+              // holds the ORIGINAL fabricated bytes. Falling through here would
+              // reach the unconditional `finalOk = true` below and ship them.
+              trace.steps.push(tgRevalidate);
+              finalOk = false;
+              break;
+            }
+          } else {
+            // AUD-F1a: the repair produced no parseable JSON (prose answer, or
+            // hit its output ceiling). Same leak — `parsed` is still the
+            // fabrication, and #273 exists precisely because models answer in
+            // prose. Fail closed rather than report success on unverified bytes.
+            finalOk = false;
+            break;
           }
         }
       }
@@ -2834,14 +3499,28 @@ export async function runGen(opts: RunGenOptions): Promise<RunGenResult> {
           pushStep: (step: any) => trace.steps.push(step),
         });
       }
+      // Budget rescue: if the model had already produced a parseable
+      // candidate when the violation fired, validate it for free (no model
+      // calls) and preserve it. The run still fails — a preserved output is
+      // an artifact of a failed run (no correctors, no grounding audit), not
+      // a green one.
+      let rescued: any = null;
+      if (postGenerateCandidate != null) {
+        const rv = handleValidate(postGenerateCandidate, validate, 'ValidateRescuedAfterBudget');
+        trace.steps.push(rv);
+        if (rv.ok) rescued = postGenerateCandidate;
+      }
+      if (trace.final) (trace.final as any).output_preserved = rescued !== null;
       return {
         ok: false,
-        output: null,
+        output: rescued,
         trace,
         runId,
         schemaId: schema.$id,
         ir,
-        errorMessage: e.message,
+        errorMessage: rescued !== null
+          ? `${e.message} (output preserved: validated without further model calls)`
+          : e.message,
         failureKind: 'budget',
       };
     }
@@ -3057,14 +3736,21 @@ export async function runGenFromIr(opts: RunGenFromIrOptions): Promise<RunGenFro
   //      gen run from the repo root) — unchanged.
   let appCorrectors: Record<string, CorrectorFn> | undefined;
   if (engineDir) {
-    const schemasFile = join(engineDir, 'schemas.ts');
-    if (!existsSync(schemasFile)) {
+    // Published/compiled engine hosts ship `schemas.js` next to the compiled
+    // wrapper (the same folder their bundler emits); the `.ts` source is a
+    // dev-time artifact and is absent from npm tarballs. Resolve the compiled
+    // sibling first, fall back to the `.ts` source for dev-time CLI runs
+    // (tsx is registered on this path).
+    const schemasCandidates = ['schemas.js', 'schemas.mjs', 'schemas.ts']
+      .map((name) => join(engineDir, name))
+      .filter((p) => existsSync(p));
+    if (schemasCandidates.length === 0) {
       throw new Error(
-        `Engine schemas file not found: ${schemasFile}. ` +
-        `Engine gens source their schemas from '<engineDir>/schemas.ts' (RED-220, RED-287).`,
+        `Engine schemas file not found: ${join(engineDir, 'schemas.ts')} (also tried schemas.js, schemas.mjs). ` +
+        `Engine gens source their schemas from '<engineDir>/schemas.{js,mjs,ts}' (RED-220, RED-287).`,
       );
     }
-    contractsMod = await import(pathToFileURL(schemasFile).href);
+    contractsMod = await import(pathToFileURL(schemasCandidates[0]).href);
   } else if (genfileDirFromSource) {
     contractsMod = genfile ? await loadContractsFromGenfile(genfile) : {};
     // RED-275: app-mode correctors discovered under <genfileDir>/app/correctors/.

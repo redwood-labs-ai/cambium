@@ -6,13 +6,28 @@
 # reviewing changes to itself.
 #
 # Behavior:
-#   - With CAMBIUM_OMLX_BASEURL secret set + endpoint reachable: real
-#     local-LLM review (recommended). The CI review gens use
-#     `model :default` (= omlx:Qwen3.5-27B-4bit per app/config/models.rb),
-#     so the secret points the runner at a LAN-local oMLX server.
-#   - Without the secret, or with an unreachable endpoint: falls back
+#   - With CAMBIUM_OMLX_BASEURL secret set + endpoint reachable +
+#     serving the model :default resolves to: real local-LLM review
+#     (recommended). The CI review gens use `model :default`
+#     (= omlx:glm-5.3-flash per app/config/models.rb), so the secret
+#     points the runner at a LAN-local OpenAI-compatible server
+#     (om-a2 / LM Studio on the tailnet).
+#   - With the secret unset, or the endpoint unreachable: falls back
 #     to --mock mode and posts a warning. The workflow always exits
 #     cleanly on its first run, before any secret is configured.
+#   - With the endpoint reachable but NOT serving the :default model:
+#     the job fails fast with an actionable message. The model is baked
+#     into the IR at compile time, so a run against a model the
+#     endpoint doesn't serve dies in schema validation — not in the
+#     probe — and that failure reads like a model bug. Failing fast
+#     here turns it into a named configuration error instead.
+#
+# The review input (exclusions, widest-that-fits -U context, the
+# authoritative metadata header, the --stat trailer) is built by
+# scripts/build-review-input.sh — the same script the README's manual
+# recipe calls, so a local run reproduces CI byte-for-byte. The three-
+# dot merge-base diff stays the diff source (#235): what the reviewer
+# sees is what a human sees on the PR page.
 #
 # Why .forgejo/workflows/ and not .github/workflows/: the Cambium
 # repo is primary-hosted on Forgejo (source.deerlarch.net) and mirrored
@@ -46,20 +61,15 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha }}
 
-      # NOTE: no `cache: 'npm'` here, and no actions/cache steps below. The
-      # Forgejo runner advertises its cache server at a Docker address
-      # (172.19.0.3:42607) on the runner container's own network, while each
-      # job runs on an isolated per-job network with no route to it. Every
-      # cache call therefore hangs to timeout: ~280s to restore ~/.npm, ~20s
-      # per actions/cache restore, and another ~280s + ~50s in the post-job
-      # saves. That was ~90% of a 12-minute run whose real work — install,
-      # tsc build, diff, and the LLM review itself — is about 70s total. If
-      # the runner's cache.host is ever fixed to an address job containers
-      # can route to, re-adding these is a small, local change.
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: 'npm'
+        # The runner's cache.server previously advertised an unroutable
+        # Docker-network address and every cache call hung to timeout —
+        # `cache:` was removed for that reason (fixed runner-side via
+        # cache.external_server; first run per key reports a miss and saves).
 
       - name: Setup Ruby
         # Cambium's Ruby surface is stdlib-only (see CLAUDE.md
@@ -90,12 +100,56 @@ jobs:
       - name: Build runner
         run: cd packages/cambium-runner && npm run build
 
+      # The three decisions that shape what the reviewer can see — the
+      # exclusions, the widest-that-fits -U context, and the authoritative
+      # metadata header — live in scripts/build-review-input.sh, not here,
+      # so the README's local-repro recipe runs the same code instead of
+      # restating it. A restated copy drifts, and a drifted recipe stops
+      # reproducing CI — the only reason the recipe exists.
       - name: Compute PR diff + touched surfaces
+        env:
+          # #336: the default 60000 clipped PR #333 to 8 of 25 files — the
+          # entire implementation and every test — and the review still posted
+          # a confident verdict. Measured headroom for `model :default`:
+          #
+          #   diff at -U10        185,645 B  ~46k tok (4 B/tok) / ~62k (3 B/tok)
+          #   system prompt         4,989 B  ~1.3k / ~1.7k tok
+          #   output ceiling (max_tokens)          32,000 tok
+          #   worst case                        ~95.5k tok of 128k context
+          #
+          # 200000 is the round number that stays safe at a pessimistic
+          # 2.5 B/tok and lets the widest-that-fits loop settle on -U10 instead
+          # of -U3 for a PR that size — so the reviewer sees what each hunk is
+          # sitting in, not just three lines of it. Going higher to reach -U15
+          # needs ~215k and starts eating the margin, so stop here.
+          #
+          # COUPLED TO `budget tokens:` in
+          # packages/cambium/app/pipelines/cambium_ci_review.pipeline.rb.
+          # That budget charges INPUT tokens too — `total_tokens` is prompt +
+          # completion — so every byte of diff above is billed against it.
+          # Raising this cap without raising that budget is how a large PR ends
+          # up over a spend ceiling, which is why both numbers were moved
+          # together in #333.
+          #
+          # Two guesses about #333's failing review job are recorded here and
+          # BOTH were wrong, so neither is repeated: first this comment named a
+          # provider 4xx on context overflow, then a `PipelineBudgetExceeded`.
+          # The job failed at 5m40s, and failed again at 5m38s after the budget
+          # was doubled — so the budget was not it either. The cause is still
+          # unknown and the log was never read (this Forgejo exposes no Actions
+          # log API, and a 6m12s run SUCCEEDED, which rules out any 5-minute
+          # timeout). Read the job log before theorising again.
+          #
+          # Re-derive both numbers together; the pipeline file carries the
+          # full derivation.
+          #
+          # Still worth fixing #336 either way — a bigger cap moves the
+          # clipping threshold, it does not remove it.
+          MAX_BYTES: "200000"
         run: |
           BASE_SHA="${{ github.event.pull_request.base.sha }}"
           git fetch origin "$BASE_SHA"
-          git diff "$BASE_SHA"...HEAD > /tmp/pr.diff
-          echo "Diff size: $(wc -c < /tmp/pr.diff) bytes"
+          scripts/build-review-input.sh "$BASE_SHA" /tmp/pr.diff
           # Surface the first 100 lines in the workflow log for debugging
           # if the pipeline produces unexpected output.
           echo "::group::Diff preview (first 100 lines)"
@@ -135,13 +189,16 @@ jobs:
       - name: Run Cambium CI Review pipeline
         env:
           # Local inference: the CI review gens declare `model :default`,
-          # which app/config/models.rb resolves to "omlx:Qwen3.5-27B-4bit".
-          # The Forgejo runner reaches oMLX over Tailscale — set
-          # CAMBIUM_OMLX_BASEURL as a repo secret pointing at the oMLX
+          # which app/config/models.rb resolves to "omlx:glm-5.3-flash".
+          # (This comment said ornith-1.5-35b for two model changes running —
+          # worth reading models.rb as the source of truth, not this line.)
+          # The Forgejo runner reaches om-a2 over Tailscale — set
+          # CAMBIUM_OMLX_BASEURL as a repo secret pointing at the om-a2
           # endpoint on the tailnet (e.g. `http://<tailnet-ip>:<port>`).
           # We probe /v1/models before each run; if the endpoint isn't
           # reachable we fall back to --mock with a warning instead of
-          # hanging.
+          # hanging, and if it doesn't serve the :default model we fail
+          # fast rather than run into schema validation.
           CAMBIUM_OMLX_BASEURL: ${{ secrets.CAMBIUM_OMLX_BASEURL }}
           # Optional bearer token. Harmless if unset and oMLX accepts
           # anonymous requests; required if oMLX is started with
@@ -162,19 +219,46 @@ jobs:
             AUTH_ARGS=(-H "Authorization: Bearer $CAMBIUM_OMLX_API_KEY")
           fi
 
+          # Strip a trailing /v1 the same way the runner's
+          # normalizeOmlxBaseUrl() does — the LM Studio form
+          # (http://<host>:<port>/v1) would otherwise double the path
+          # in the probe ("/v1/v1/models") and fall back to mock.
+          OMLX_BASE="${CAMBIUM_OMLX_BASEURL%/v1}"
+          OMLX_BASE="${OMLX_BASE%/}"
+
           if [ -z "$CAMBIUM_OMLX_BASEURL" ]; then
             MOCK_FLAG="--mock"
             echo "::warning::CAMBIUM_OMLX_BASEURL secret not set — running in --mock mode (canned response). Configure the secret in repo settings to enable real reviews."
-          elif curl --max-time 5 -sS -o /dev/null -f "${AUTH_ARGS[@]}" "$CAMBIUM_OMLX_BASEURL/v1/models"; then
+          elif curl --max-time 5 -sS -o /dev/null -f "${AUTH_ARGS[@]}" "$OMLX_BASE/v1/models"; then
+            # The model is baked into the IR at compile time by
+            # packages/cambium/app/config/models.rb. If the endpoint
+            # doesn't serve it, every step dies in schema validation and
+            # the log reads like a model bug — check before spending 2
+            # minutes. models.rb owns the fact.
+            MODEL=$(awk '/^default /{print $2; exit}' packages/cambium/app/config/models.rb | tr -d '"')
+            echo "::group::Served models"
+            curl --max-time 5 -sS "${AUTH_ARGS[@]}" "$OMLX_BASE/v1/models" | tee /tmp/models.json
+            echo "::endgroup::"
+            if ! grep -qF "${MODEL#*:}" /tmp/models.json; then
+              echo "::error::model \"$MODEL\" (from packages/cambium/app/config/models.rb) is not served by $CAMBIUM_OMLX_BASEURL — load it in LM Studio or re-point :default."
+              exit 1
+            fi
             MOCK_FLAG=""
-            echo "Real-LLM mode (oMLX reachable at $CAMBIUM_OMLX_BASEURL)"
+            echo "Real-LLM mode (oMLX reachable at $CAMBIUM_OMLX_BASEURL, serving $MODEL)"
           else
             MOCK_FLAG="--mock"
             echo "::warning::oMLX at $CAMBIUM_OMLX_BASEURL not reachable from the runner — running in --mock mode."
             # Probe failed — re-run verbose so the workflow log shows
-            # the actual cause (DNS / TLS / 401 / connection refused).
-            echo "::group::Probe diagnostics (curl -v)"
-            curl --max-time 5 -v "${AUTH_ARGS[@]}" "$CAMBIUM_OMLX_BASEURL/v1/models" 2>&1 || true
+            # the actual cause (DNS / TLS / connection refused). Deliberately
+            # WITHOUT AUTH_ARGS: `curl -v` echoes request headers, which would
+            # put `Authorization: Bearer <CAMBI...EY>` in the log. Runner
+            # secret-masking should catch it, but there is no reason to rely
+            # on that — none of the failure modes worth diagnosing here need
+            # the token. An unauthenticated 401 in this output means the
+            # endpoint is reachable and the key is the problem, which is
+            # itself the diagnosis.
+            echo "::group::Probe diagnostics (curl -v, unauthenticated)"
+            curl --max-time 5 -v "$OMLX_BASE/v1/models" 2>&1 || true
             echo "::endgroup::"
           fi
           node cli/cambium.mjs run \

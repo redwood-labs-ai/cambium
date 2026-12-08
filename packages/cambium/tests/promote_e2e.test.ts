@@ -133,7 +133,9 @@ describe('#199: cambium promote end-to-end (mock, real CLI)', () => {
       maxBuffer: 20 * 1024 * 1024,
     });
     expect(vitestRed.status, `expected vitest to fail against a corrupted snapshot:\n${vitestRed.stdout}`).not.toBe(0);
-    expect(vitestRed.stdout).toContain('difference(s)');
+    // vitest 4 routes the detailed failure report (the "difference(s)" line)
+    // to stderr; vitest 3 routed it to stdout — check the combined output.
+    expect(vitestRed.stdout + vitestRed.stderr).toContain('difference(s)');
 
     writeFileSync(snapshotPath, snapshotBefore);
     const vitestGreenAgain = spawnSync('npx', ['vitest', 'run', TEST_REL], {

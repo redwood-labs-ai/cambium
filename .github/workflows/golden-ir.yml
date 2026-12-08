@@ -6,8 +6,9 @@
 #   1. External contributors open PRs on GitHub (the Forgejo instance is
 #      private). Those PRs never reach the Forgejo runner, so without this
 #      file they land with no compiler gate at all.
-#   2. GitHub-hosted runners are x86_64; the Forgejo runner is an arm64 Pi.
-#      Running both gives architecture coverage for free.
+#   2. GitHub-hosted runners are x86_64; the Forgejo runner is now a
+#      12-core/64GB box (previously an arm64 Pi). Running both gives
+#      architecture coverage for free.
 #   3. This lane pins Ruby 3.4 — the version `scripts/test-on-ruby.mjs`
 #      defaults to and the one Alpine ships (SECURITY.md § Ruby supply
 #      chain). The Forgejo lane installs system Ruby from a bullseye

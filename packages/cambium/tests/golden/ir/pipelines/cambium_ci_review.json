@@ -18,7 +18,7 @@
     },
     "policies": {
       "budget": {
-        "tokens": 100000
+        "tokens": 200000
       },
       "bind_defaults": "explicit",
       "memory": [],
