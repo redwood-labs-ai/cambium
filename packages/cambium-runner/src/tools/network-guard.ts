@@ -29,7 +29,7 @@ const dnsLookup = promisify(dnsLookupCb);
 // ── Decision shape ──────────────────────────────────────────────────────
 
 export type GuardDecision =
-  | { allowed: true;  host: string; resolved_ips: string[]; matched: 'allowlist' | 'wildcard' }
+  | { allowed: true;  host: string; resolved_ips: string[]; matched: 'allowlist' | 'wildcard' | 'allowlist_ip' }
   | { allowed: false; host: string; reason: GuardDenyReason; rule?: string; resolved_ips?: string[] };
 
 export type GuardDenyReason =
@@ -204,6 +204,14 @@ export function checkHost(host: string, policy: NetworkPolicy): GuardDecision {
   // IP literal: skip hostname allowlist (an IP can't match a hostname suffix
   // anyway). Run private-range check directly.
   if (isIpLiteral(h)) {
+    // An IP NAMED IN THE ALLOWLIST is explicit operator intent (e.g. a local
+    // test double at 127.0.0.1 for point-in-time replay) and wins over the
+    // private-range default — denylist and metadata already outrank the
+    // allowlist above, so this only relaxes what the operator named by hand.
+    // (time-machine, 2026-11-05)
+    if (policy.allowlist.includes(h)) {
+      return { allowed: true, host: h, resolved_ips: [h], matched: 'allowlist_ip' };
+    }
     if (policy.block_private && isPrivateIp(h)) {
       return { allowed: false, host: h, reason: 'block_private', rule: 'default' };
     }
@@ -339,7 +347,8 @@ export async function guardedFetch(
     throw err;
   }
 
-  const pinnedIp = decision.resolved_ips[0];
+  // Starlink IPv6 to some CDNs (Cloudflare measured 2026-11-02) TLS-times-out; prefer an IPv4 candidate when DNS returned one.
+  const pinnedIp = decision.resolved_ips.find((ip) => parseV4(ip) !== null) ?? decision.resolved_ips[0];
 
   // undici's buildConnector returns a connect fn we can wrap. We rewrite the
   // connection target's hostname to the pinned IP while leaving servername

@@ -65,9 +65,9 @@ function twoCallsPerTurn(turnsWithCalls: number) {
   let turn = 0;
   return async (opts: any) => {
     turn += 1;
-    // A forced-final turn is offered no tools; answer with content, as a real
-    // model would.
-    const toolsOffered = (opts?.tools?.length ?? 0) > 0;
+    // A forced-final turn lists the tools with toolChoice 'none', which
+    // forbids a call; answer with content, as a real model would.
+    const toolsOffered = (opts?.tools?.length ?? 0) > 0 && opts?.toolChoice !== 'none';
     if (toolsOffered && turn <= turnsWithCalls) {
       return {
         message: {
@@ -141,7 +141,7 @@ describe('agentic tool-call budget accounting', () => {
     let turn = 0;
     const model = async (opts: any) => {
       turn += 1;
-      if ((opts?.tools?.length ?? 0) > 0 && turn <= 3) {
+      if ((opts?.tools?.length ?? 0) > 0 && opts?.toolChoice !== 'none' && turn <= 3) {
         return {
           message: {
             content: null,

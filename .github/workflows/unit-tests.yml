@@ -6,8 +6,9 @@
 # without a GitHub-side copy those PRs get the golden-IR gate but never
 # the ~2200-test unit suite — a bigger coverage gap than skipping the IR
 # corpus mirror would be, since the unit suite is the superset. GitHub-
-# hosted runners are also x86_64 against the Forgejo runner's arm64 Pi,
-# so this doubles as architecture coverage.
+# hosted runners are also x86_64 against the Forgejo runner's
+# (previously ARM, now 12-core/64GB) hardware, so this doubles as
+# architecture coverage.
 #
 # Ruby is pinned to 3.4 here for the same reason golden-ir.yml pins it:
 # it's the version `scripts/test-on-ruby.mjs` defaults to and the one

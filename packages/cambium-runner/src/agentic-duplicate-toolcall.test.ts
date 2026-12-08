@@ -5,8 +5,9 @@
  * turns until the 87k-token transcript blew the provider's context window.
  *
  * Expected behavior: an exact-duplicate call (fnName + args) is not re-dispatched;
- * the model is told it already made that call; the call still counts against the
- * budget so the existing max_tool_calls backstop keeps its teeth.
+ * the model is told it already made that call; it still counts toward the loop's
+ * totalToolCalls backstop, but NOT the spend budget (a skipped call costs zero
+ * API spend — charging it once discarded an already-produced final output).
  */
 import { describe, it, expect } from 'vitest';
 import { join } from 'node:path';
@@ -105,8 +106,9 @@ describe('agentic mode — exact-duplicate tool call guard', () => {
 
     // Three model turns: ask, ask-again (one skipped), answer.
     expect(turns.length).toBe(3);
-    // Distinct args still dispatch ("y" ran once); duplicates still bill.
-    expect(budget.getToolUsage('probe').calls).toBe(3);
+    // Distinct args still dispatch ("y" ran once); duplicates are free —
+    // only the two real dispatches bill the spend budget.
+    expect(budget.getToolUsage('probe').calls).toBe(2);
     expect(result.result.meta.total_tool_calls).toBe(3);
   });
 

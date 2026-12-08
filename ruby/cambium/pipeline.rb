@@ -1067,7 +1067,10 @@ module Cambium
         'version' => PIPELINE_VERSION,
         'kind'    => 'Pipeline',
         'name'    => klass.name,
-        'entry'   => { 'class' => klass.name, 'method' => method, 'source' => file },
+        # #296: workspace-relative when the pipeline is under the compile
+        # cwd (runPipelineFromIr joins this against run cwd; an absolute
+        # build-machine path is meaningless on the consumer's machine).
+        'entry'   => { 'class' => klass.name, 'method' => method, 'source' => Cambium.portable_entry_source(file) },
         'input'   => defs['inputs'],
         'policies' => {
           'budget'        => defs['budget'].empty? ? nil : defs['budget'],

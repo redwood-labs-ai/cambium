@@ -6,6 +6,30 @@ require_relative './cron'    # RED-305: cron expression support
 module Cambium
   class CompileError < StandardError; end
 
+  # #296: portable `entry.source` for emitted IR. When the gen file sits
+  # at or under the directory compile was invoked from (the workspace —
+  # every `cambium compile`/`compile-all` run in a gen's own project uses
+  # that project root as cwd), emit the workspace-relative path so the
+  # artifact carries no build-machine absolute path. The runner already
+  # re-resolves this field by joining it against run-time cwd
+  # (`resolve`/`resolveSource` in pipeline.ts, the same walk-up shape in
+  # engine-root.ts), so a workspace-relative value stays meaningful on
+  # every machine the workspace ships to (#195). A gen outside the
+  # invocation cwd keeps the operator-supplied path unchanged — there is
+  # no workspace there to name it against. Canonicalize both sides with
+  # realpath (falling back to expand_path when the gen path itself
+  # doesn't exist yet) because macOS resolves /var → /private/var and a
+  # naively-joined tmpdir gen would otherwise miss the prefix match.
+  # Core-only (File.expand_path / File.realpath / Dir.pwd) to stay inside
+  # the stdlib allowlist checked by scripts/check-ruby-deps.mjs.
+  def self.portable_entry_source(file)
+    return file if file.nil? || file.empty?
+    abs = File.expand_path(file)
+    abs = File.realpath(abs) if File.exist?(abs)
+    pwd = File.realpath(Dir.pwd)
+    abs.start_with?(pwd + File::SEPARATOR) ? abs[(pwd.length + 1)..] : file
+  end
+
   # Engine-mode sentinel (RED-220 / RED-246). A directory containing
   # this file is an engine folder — discovery walks stop here and do
   # not climb back into a host project. Used by the compiler's
@@ -488,11 +512,19 @@ module Cambium
         per_run_str = per_run.transform_keys(&:to_s)
         unknown = per_run_str.keys - allowed_run_metrics
         raise ArgumentError, "unsupported budget metric(s) for per_run: #{unknown.join(', ')}" unless unknown.empty?
-        %w[max_calls max_tokens].each do |int_metric|
-          next unless per_run_str.key?(int_metric)
-          val = per_run_str[int_metric]
+        if per_run_str.key?('max_tokens')
+          val = per_run_str['max_tokens']
           unless val.is_a?(Integer) && val > 0
-            raise ArgumentError, "budget per_run #{int_metric}: must be a positive Integer, got #{val.inspect}"
+            raise ArgumentError, "budget per_run max_tokens: must be a positive Integer, got #{val.inspect}"
+          end
+        end
+        # max_calls: 0 is allowed. The gen lists its tools (so its request
+        # shares a prompt-cache prefix with gens that call them) and answers
+        # in one turn without calling any.
+        if per_run_str.key?('max_calls')
+          val = per_run_str['max_calls']
+          unless val.is_a?(Integer) && val >= 0
+            raise ArgumentError, "budget per_run max_calls: must be a non-negative Integer, got #{val.inspect}"
           end
         end
         if per_run_str.key?('max_duration')
@@ -1715,7 +1747,8 @@ module Cambium
       #   budget :research_defaults
       #
       # Slots: per_tool, per_run. Same per-slot mixing rule as `security`.
-      # per_run metrics: max_calls (positive integer), max_tokens (positive integer),
+      # per_run metrics: max_calls (non-negative integer; 0 lists the tools but allows
+      # no call), max_tokens (positive integer),
       # max_duration ("Ns"/"Nm"/"Nh"). per_tool metrics: max_calls only.
       def budget(*args, **opts)
         if args.length > 1
@@ -2217,6 +2250,47 @@ module Cambium
         # the source path when this is nil; an explicit value always wins.
         entry['format'] = format.to_s unless format.nil?
         _cambium_defaults[:grounding] = entry
+      end
+
+      # #274: ground a gen's numeric output in the tool results its own agentic
+      #   run produced, instead of in a source document.
+      #
+      #   grounded_in_tools fields: [:price, :volume]
+      #
+      # Deliberately NOT a `verify:` value on `grounded_in` (DEC-001). Tool
+      # results are not a context key, and `grounded_in`'s source MUST resolve to
+      # non-empty `ir.context[source]` — the runner fails the run with
+      # `GroundingMissing` otherwise. Making the source optional for one verify
+      # value would put a `policies.grounding` with no `source` on the wire, which
+      # every grounding code path assumes exists. A sibling keyword leaves
+      # `grounded_in` untouched.
+      #
+      # No positional source: there is nothing to name. The haystack is the run's
+      # own successful tool dispatches, which the runner reads back out of the
+      # `AgenticTurn` trace rows.
+      #
+      # `fields:` is REQUIRED here, unlike `grounded_in`'s optional allowlist
+      # (DEC-003). An agentic output is mostly NOT tool-sourced — summaries,
+      # computed percentages, dates — so an optional allowlist makes those fail by
+      # construction and every firing costs a repair generation.
+      def grounded_in_tools(fields:)
+        unless fields.is_a?(Array) && fields.all? { |f| f.is_a?(Symbol) }
+          raise ArgumentError,
+                "grounded_in_tools fields: must be an Array of Symbols, got #{fields.inspect}"
+        end
+
+        if fields.empty?
+          raise ArgumentError,
+                'grounded_in_tools fields: must be non-empty. The allowlist is required, '
+                'not optional: derived and computed fields (percentages, aggregates, '
+                'anything a corrector calculates) are not tool-sourced and must not be '
+                'checked against tool results. Omitting the check entirely is the way to '
+                'leave those fields alone.'
+        end
+
+        # Absent-when-unset (DEC-008): the key does not exist at all unless this
+        # primitive is declared, so an existing gen compiles byte-identically.
+        _cambium_defaults[:tool_grounding] = { 'fields' => fields.map(&:to_s) }
       end
 
       # #182: name context keys that must reach the model but must NOT

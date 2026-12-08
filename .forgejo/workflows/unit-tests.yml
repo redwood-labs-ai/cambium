@@ -32,6 +32,18 @@
 # print "No test files found" and exit non-zero, not a quiet 0). Nothing
 # in this workflow pipes or filters that output.
 #
+# Since the shard split (#302) there is one such summary line PER SHARD and
+# the counts are split across them — the memory cluster lands in whichever
+# shard vitest assigns it to. Read all eight lines and add them; a single
+# shard's numbers are not the suite's.
+#
+# #302 also switched these runs to `--reporter=dot`, which DROPS the
+# per-file "(18 tests | 18 skipped)" lines. The four summary lines survive,
+# and those are the load-bearing signal — a broken `include` glob still
+# prints "No test files found" and exits non-zero. If you ever need the
+# per-file breakdown to chase a specific skip, drop `--reporter=dot` for
+# that one run rather than removing it from the workflow.
+#
 # Node setup mirrors ci-review.yml / golden-ir.yml (Node 22). Ruby setup
 # also mirrors them: system Ruby from apt, avoiding ruby/setup-ruby@v1
 # because Forgejo's action mirror tracks upstream's runs.using=node24 bump
@@ -39,20 +51,26 @@
 # setup would fail before any step runs. System Ruby from apt is enough
 # since Cambium's Ruby surface is stdlib-only (json, digest).
 #
-# Worker-pool size (runs 320, 323): the runner (nas-pi) is a small, shared
-# ARM board. Both of those runs had ZERO test failures and still exited
-# non-zero, on vitest's own internal worker->main "onTaskUpdate" progress
-# RPC timing out (a hardcoded 60s that vitest does not expose as an
-# option). Run 323 proves capping workers is not by itself sufficient:
+# Worker-pool size (runs 320, 323): the runner was then a small, shared ARM
+# board (`nas-pi`). Both of those runs had ZERO test failures and still
+# exited non-zero, on vitest's own internal worker->main "onTaskUpdate"
+# progress RPC timing out (a hardcoded 60s that vitest does not expose as
+# an option). Run 323 proves capping workers is not by itself sufficient:
 # VITEST_MAX_WORKERS='2' demonstrably took effect (summed test time
 # 433s -> 323s) and the error still fired. It is now '1', green on run
-# 326. The reason 2 was still too many: this suite's slow tests shell out
-# to `cambium run`, so each vitest worker is a worker plus a node and a
+# 326. The reason 2 was still too many then: this suite's slow tests shell
+# out to `cambium run`, so each vitest worker is a worker plus a node and a
 # ruby subprocess — ~5-7 runnable processes on 4 cores at 2 workers, with
 # vitest's main loop (which must answer the RPC inside 60s) competing as
 # one more. Sizing this against nproc alone undercounts by roughly 3x.
 # vitest.config.ts carries the mechanism and the falsified hypotheses
 # with their evidence. Read it before changing this value.
+#
+# The runner has since changed: it is a 12-core/64GB box (per Steve), not
+# the 4-core ARM board these numbers came from. The 4-core/60s narrative is
+# the historical record of what was measured then, not a current claim —
+# whether '1' is still the right cap on the new hardware is unverified.
+# Until a run on the new runner is checked, keep '1'.
 #
 # The "Runner resources" step below exists because the runner tells us
 # nothing about the hardware, and that gap sent this investigation at a
@@ -60,10 +78,43 @@
 # aarch64, 16214 MB total / 13671 MB available, swap untouched. The box
 # is CPU-bound, not memory-bound. Keep the step: if this job fails here
 # again, its output is the evidence to start from rather than a theory.
+# (The 4-core / 16GB figures above are the historical measurement from
+# the old runner; the current runner reports 12 cores and 64GB.)
 #
 # GitHub's hosted runners are dedicated (not shared) and have not shown
-# this failure, so this is Forgejo-only — .github/workflows/unit-tests.yml
-# is intentionally unchanged.
+# this failure, so the worker cap and the shard split below are both
+# Forgejo-only — .github/workflows/unit-tests.yml is intentionally
+# unchanged.
+#
+# Shard split (#302, runs 501/520/521): `VITEST_MAX_WORKERS: '1'` was green
+# at run 326 and then stopped holding, because the suite grew into the same
+# failure from the other side. Test time went 251.60s (run 326, green) ->
+# 316.18s (499, green) -> 319.76s (501, FAIL) -> 320.60s (517, green) ->
+# 321.87s (520, FAIL) -> 324.27s (521, FAIL). Runs 517 and 520 are 2.2s
+# apart in total duration with opposite outcomes, and 520/521 are the SAME
+# commit — so at this length the 60s deadline is missed more often than not,
+# and a rerun is not a workaround.
+#
+# Ruling things out first, so nobody re-runs these: the three workflows for
+# a PR execute strictly SERIALLY on this runner (review 12:42:11->12:44:53,
+# golden 12:44:53->12:45:38, unit 12:45:38->12:52:37 on run 520), so the
+# unit job has the box to itself; and memory was re-measured at 13457 MB
+# available with 1 MB of swap touched. Neither is the constraint.
+#
+# So: eighth the run instead of shrinking the worker pool again, which has
+# no room left below 1. Eight shards land ~half the per-shard test time of
+# the four-shard split (~70s and ~45s locally, scaled), well inside the band
+# that was green for 170+ runs. The trade is honest and worth stating: because
+# the runner is serial, wall clock goes UP by four more setup blocks (apt + npm
+# ci + build, ~60-90s each) since that work now happens eight times. The job is
+# slower and it finishes.
+#
+# `--shard` splits by FILE, so the split is uneven by design — one shard
+# currently carries the memory-backend skip cluster. Do not "balance" it by
+# moving files; vitest owns the assignment and it changes as files are added.
+# What must hold is that the shards SUM to the whole suite: 187 files (the
+# four-shard split summed to the same 187, verified against the unsharded run
+# before this landed), 2535 passed and 38 skipped.
 
 name: Unit Test Suite
 
@@ -81,20 +132,32 @@ jobs:
     permissions:
       contents: read
 
+    strategy:
+      # All eight shards always run. The default (fail-fast: true) would
+      # cancel the rest the moment one goes red, which is exactly
+      # backwards for a test suite: a real failure in one eighth says nothing
+      # about the others, and cancelling costs the information you opened the
+      # log for.
+      fail-fast: false
+      matrix:
+        # SHARD TOTAL LIVES IN TWO PLACES — this list and the `--shard`
+        # denominator in the run step below. Change both together; a
+        # mismatch silently drops or double-runs files rather than erroring.
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # NOTE: no `cache: 'npm'` here, and no actions/cache steps below. The
-      # Forgejo runner advertises its cache server at a Docker address
-      # (172.19.0.3:42607) on the runner container's own network, while each
-      # job runs on an isolated per-job network with no route to it. Every
-      # cache call therefore hangs to timeout (see ci-review.yml's NOTE for
-      # the full breakdown). Do not reintroduce it here.
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: 'npm'
+        # Cache was previously removed: the runner's cache server advertised
+        # an unroutable Docker-network address and every call hung to timeout
+        # (see ci-review.yml's history). Fixed runner-side via
+        # cache.external_server; first run per key reports a miss and saves.
 
       - name: Setup Ruby
         # Cambium's Ruby surface is stdlib-only (see CLAUDE.md
@@ -124,9 +187,26 @@ jobs:
       - name: Install dependencies
         run: npm ci --prefer-offline --no-audit --no-fund
 
-      - name: Run unit test suite
+      - name: Run unit test suite (shard ${{ matrix.shard }} of 8)
         env:
           # See the header comment above (runs 320, 323) and vitest.config.ts.
           # '2' was tried in run 323 and was NOT sufficient — do not revert.
+          # Still needed alongside the shard split: this caps CPU
+          # oversubscription WITHIN a shard, while the split caps the run's
+          # length. Two levers on the same failure, neither redundant.
           VITEST_MAX_WORKERS: '1'
-        run: npm test
+        # `npm test` is `npm run build && vitest run`, and npm appends extra
+        # args to the end of that string — so `-- --shard=...` lands on
+        # `vitest run`, not on `npm run build`. Verified before landing;
+        # don't rewrite this as a bare `npx vitest run` without the build.
+        #
+        # `--reporter=dot` is the second half of the #302 fix, added after
+        # the first sharded run: shard 1 STILL blew the deadline at 192.97s
+        # of test time while shard 2 passed at 127.27s — and run 326 had
+        # been green at 251.60s for the WHOLE suite. Duration is therefore
+        # not the governing variable; the reporter work serialized on the
+        # main loop is. #244 falsified reporter *output volume* by raising
+        # `slowTestThreshold`, which only suppresses slow-test LINES; this
+        # is a different lever — far fewer per-task `report()` awaits for
+        # the main loop to get through inside its 60s.
+        run: npm test -- --shard=${{ matrix.shard }}/8 --reporter=dot

@@ -274,8 +274,12 @@ export function buildGenSystem(ir: any, schema: any, opts?: { agentic?: boolean 
   ];
 
   if (agentic) {
+    // One sentence for every tool budget: a fan-out branch with a budget of 0
+    // and a critic that may call its tools must send the same system text to
+    // share one cache entry. NO_TOOL_CALLS_NOTE, in the uncached tail, is the
+    // request that says no tool call will run.
     systemParts.push(
-      'You have access to tools. Call them as needed to complete the task.',
+      'You have access to tools. Call them as needed to complete the task, unless this request says that no tool call will run.',
       'When you are done, respond with the final JSON output matching the schema above.',
     );
   }
@@ -959,12 +963,24 @@ export async function handleRepair(
    *  name the model that actually ran. */
   repairModel: any = ir.model,
   /** RED-175: the material the complaint is about — the gen's `{ documents,
-   *  groundingTextByKey }` plus the task text, passed at the five semantic
+   *  groundingTextByKey }` plus the task text, passed at the six semantic
    *  sites (`Review`, `Consensus`, `Corrector`, `Grounding`, field-values
-   *  `Grounding`). Absent at the two structural sites (schema shape,
-   *  consensus-pass shape), which stay on the lean prompt and produce
-   *  byte-identical requests to pre-RED-175. */
-  source?: { documents: DocumentBlock[]; groundingTextByKey: Record<string, string>; task?: string },
+   *  `Grounding`, tool-result values #274). Absent at the two structural sites
+   *  (schema shape, consensus-pass shape), which stay on the lean prompt and
+   *  produce byte-identical requests to pre-RED-175. */
+  source?: {
+    documents: DocumentBlock[];
+    groundingTextByKey: Record<string, string>;
+    task?: string;
+    /**
+     * #274 DEC-007: the labelled numeric scalar index for a `grounded_in_tools`
+     * gen — the numbers the checker compared against. Rendered into the
+     * uncached tail, so it moves no cache key. Agentic repair cannot ride the
+     * prompt cache anyway (#232), which is why this is a compact index rather
+     * than the raw tool output (229 KB observed in one turn).
+     */
+    toolEvidence?: string;
+  },
 ): Promise<{ raw: string; parsed: any; result: StepResult }> {
   const schemaKeys = Object.keys(schema.properties ?? {});
 
@@ -994,7 +1010,7 @@ export async function handleRepair(
 
   const formattedErrors = formatValidationErrors(errors);
 
-  // RED-175: five of the seven repair sites are *semantic* — the complaint is
+  // RED-175: six of the eight repair sites are *semantic* — the complaint is
   // about a quote or a value that lives in the source document. Hand those the
   // document, and build their prompt through the SAME assemblers handleGenerate
   // uses (`buildGenSystem` / `buildCacheablePrefix`): byte-identical system +
@@ -1067,6 +1083,12 @@ export async function handleRepair(
       '',
       'VALIDATION_ERRORS:',
       formattedErrors.join('\n'),
+      // #274 DEC-007: only for a `grounded_in_tools` gen. Splatted empty when
+      // absent, exactly as `excludedTail` above, so a repair without tool
+      // evidence is byte-identical to one without it before this existed.
+      ...(source.toolEvidence
+        ? ['', 'TOOL_RESULT_VALUES (the numbers your output was checked against):', source.toolEvidence]
+        : []),
       '',
       'REPAIR RULES:',
       '- Output MUST be JSON only. No markdown. No code fences. No reasoning.',
@@ -1075,6 +1097,10 @@ export async function handleRepair(
       '- Fix every cited quote to text that appears VERBATIM in DOCUMENT above —',
       '  copy it exactly, including punctuation.',
       '- Never delete a citation or a grounded value; correct it instead.',
+      ...(source.toolEvidence
+        ? ['- Correct a flagged number to the value shown in TOOL_RESULT_VALUES.',
+           '  Do not leave a field empty and do not delete it to make the complaint go away.']
+        : []),
       '- Keep every key from OUTPUT_JSON_TEMPLATE. Add none.',
       '',
       'Return repaired JSON only.',
@@ -1440,7 +1466,16 @@ export type GenerateWithToolsFn = (opts: {
    *  first user message upstream, using the same
    *  `supportsPromptCacheControl` gate generateText uses. */
   cachedPrefix?: string;
+  /** `'none'`: a turn that may not call a tool. The runner keeps `tools`
+   *  listed where the provider can forbid the call, and sends `[]` where it
+   *  cannot. See GenerateWithToolsOpts.toolChoice. */
+  toolChoice?: 'none';
 }) => Promise<{ message: { content: string | null; tool_calls?: ToolCallMsg[] }; usage?: TokenUsage }>;
+
+/** The instruction a gen with a tool budget of 0 gets after its prompt. */
+export const NO_TOOL_CALLS_NOTE =
+  'No tool calls are available in this run. The tools in this request are listed for reference only, ' +
+  'and a tool call will not run. Work only from the material in this prompt, and answer with the final JSON now.';
 
 export async function handleAgenticGenerate(
   step: any,
@@ -1485,7 +1520,12 @@ export async function handleAgenticGenerate(
   // spliced on the same way (AUD-182-003 filter-join included), for the same
   // reason. See the notes there.
   const instruction = step.prompt ?? '';
-  const promptText = [instruction, excludedTail].filter(Boolean).join('\n\n');
+  // A gen with a tool budget of 0 sees its tools in the request (they keep
+  // the cache prefix shared) but may not call one. Say so plainly, in the
+  // uncached tail, so the model works from what it has instead of hedging
+  // about what it would look up. The cached prefix is unchanged.
+  const noToolsNote = maxToolCalls === 0 && toolsOpenAI.length > 0 ? NO_TOOL_CALLS_NOTE : '';
+  const promptText = [instruction, excludedTail, noToolsNote].filter(Boolean).join('\n\n');
 
   // Legacy single-string layout, byte-for-byte what the runner folds back
   // for providers that can't mark a breakpoint. Used directly when the
@@ -1531,10 +1571,16 @@ export async function handleAgenticGenerate(
   for (let turn = 0; turn < turnLimit; turn++) {
     const turnStarted = Date.now();
 
-    // On the last allowed turn (or after a budget violation), omit tools to
-    // force the model to produce content from what it already has.
+    // On the last allowed turn (or after a budget violation), forbid tool
+    // calls to force the model to produce content from what it already has.
+    // The tools stay listed with `toolChoice: 'none'` rather than dropped:
+    // the tools block opens the prompt-cache prefix, so dropping it made a
+    // forced-final turn re-write the whole cached prompt. A gen with
+    // `max_calls: 0` is forced-final on its first turn, so it answers in one
+    // turn while sending the same prefix as a gen that may call its tools.
+    // The runner falls back to `tools: []` for a provider that cannot take
+    // `toolChoice` (oMLX, Ollama), which is the request those turns sent before.
     const forceFinal = totalToolCalls >= maxToolCalls || budgetExhausted;
-    const toolsForTurn = forceFinal ? [] : toolsOpenAI;
     if (forceFinal && totalToolCalls > 0) {
       const reason = budgetExhausted ? 'budget exhausted' : 'tool call limit reached';
       log(`⟳ Turn ${turn + 1}: forcing final output (${reason})`);
@@ -1563,7 +1609,8 @@ export async function handleAgenticGenerate(
     const response = await generateWithTools({
       model: ir.model.id,
       messages,
-      tools: toolsForTurn,
+      tools: toolsOpenAI,
+      ...(forceFinal ? { toolChoice: 'none' as const } : {}),
       max_tokens: Number(ir.model.max_tokens ?? 1200),
       temperature: ir.model.temperature,
       effort: ir.effort,
@@ -1621,9 +1668,14 @@ export async function handleAgenticGenerate(
         // same call verbatim forever — observed burning 39 turns and 87k
         // transcript tokens (then a hard 400 from the provider's context
         // limit) re-running one web_search. Skip the re-dispatch, hand back a
-        // synthetic turn that says so, but still count the call: this is a
-        // faster trigger for the max_tool_calls backstop, not a replacement —
-        // an unlimited free retry would loop forever without tripping forceFinal.
+        // synthetic turn that says so, and keep counting it toward
+        // totalToolCalls: that is the loop backstop (forceFinal), so a
+        // repeat-happy model still terminates.
+        // It is NOT charged to the spend budget (2026-11-03, live on NTDOY):
+        // a deduped call never dispatches and costs zero API spend, but the
+        // old charge walked max_calls up on free no-ops, tripped the budget
+        // post-loop, and discarded an already-produced final output — the
+        // spend cap billed for calls the guard exists to prevent.
         // ASSUMPTION (reads the tool's output as inert data): the reply hands
         // back what the FIRST call returned, so it must not claim freshness —
         // web_search/execute_code/read_file may answer differently now. Say
@@ -1648,7 +1700,6 @@ export async function handleAgenticGenerate(
         // stores a bare falsy result (0, "", null) and the loop starts
         // re-dispatching the very call this guard exists to kill.
         if (prior !== undefined) {
-          env.budget?.addToolCall(fnName);
           const echo = JSON.stringify(prior.result) ?? 'null';
           const fits = echo.length <= 2000;
           toolResult = {
@@ -1729,8 +1780,16 @@ export async function handleAgenticGenerate(
     if (finalRaw) log(`  ${finalRaw.slice(0, 150)}${finalRaw.length > 150 ? '...' : ''}`);
     try {
       finalParsed = extractJson(finalRaw);
-    } catch {
-      log(`  ✗ Failed to parse JSON from output`);
+    } catch (e: any) {
+      log(`  ✗ Failed to parse JSON from output: ${e.message ?? e}`);
+      // The raw text is otherwise lost on this path (trace keeps only a
+      // preview) — surface the window around the parse offset so the defect
+      // is diagnosable from the log alone.
+      const m = /char (\d+)/.exec(String(e.message ?? ''));
+      if (m) {
+        const i = Number(m[1]);
+        log(`    near: ${JSON.stringify(finalRaw.slice(Math.max(0, i - 120), i + 60))}`);
+      }
     }
 
     // RED-174: this branch used to swallow the failure in a bare catch and
@@ -1769,6 +1828,7 @@ export async function handleAgenticGenerate(
           reason: 'no_json',
           raw_preview: finalRaw.slice(0, 200),
           usage: response.usage,
+          model_used: (response as any).modelUsed ?? ir.model.id,
         },
       });
       messages.push({ role: 'assistant', content: finalRaw });
@@ -1790,6 +1850,10 @@ export async function handleAgenticGenerate(
         total_tool_calls: totalToolCalls,
         raw_preview: finalRaw.slice(0, 400),
         usage: response.usage,
+        // Every step that carries `usage` names the model that spent it, so a
+        // cost reader can price it. A one-turn loop (a gen with a tool budget
+        // of 0) has no AgenticTurn before this step to borrow the model from.
+        model_used: (response as any).modelUsed ?? ir.model.id,
         ...(finalCeiling ? { output_ceiling: finalCeiling } : {}),
       },
     });

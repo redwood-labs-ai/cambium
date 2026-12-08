@@ -35,20 +35,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # NOTE: no `cache: 'npm'` here, and no actions/cache steps below. The
-      # Forgejo runner advertises its cache server at a Docker address
-      # (172.19.0.3:42607) on the runner container's own network, while each
-      # job runs on an isolated per-job network with no route to it. Every
-      # cache call therefore hangs to timeout: ~280s to restore ~/.npm, ~20s
-      # per actions/cache restore, and another ~280s in the post-job save.
-      # That was ~90% of an 11-minute run whose real work is under a minute.
-      # `npm ci` from cold takes ~7s here, so the cache never paid for itself
-      # even in principle. If the runner's cache.host is ever fixed to an
-      # address job containers can route to, re-adding it is a two-line change.
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: 'npm'
+        # Cache was previously removed: the runner's cache server advertised
+        # an unroutable Docker-network address and every call hung to timeout.
+        # Fixed runner-side via cache.external_server; first run per key
+        # reports a miss and saves. (Historical note: `npm ci` from cold took
+        # ~7s here, so this cache is a small win at best.)
 
       - name: Setup Ruby
         # Cambium's Ruby surface is stdlib-only (see CLAUDE.md

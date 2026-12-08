@@ -44,7 +44,7 @@ import { fileURLToPath } from 'node:url';
  * contract). Widening this signature to throw would take that choice
  * away from both existing, deliberately-different callers.
  */
-export function resolveCompileRb(explicit?: string): string | null {
+export function resolveCompileRb(explicit?: string, resolveFrom?: string): string | null {
   if (explicit && explicit.trim()) return explicit;
 
   const envCompileRb = process.env.CAMBIUM_COMPILE_RB;
@@ -52,7 +52,16 @@ export function resolveCompileRb(explicit?: string): string | null {
 
   try {
     const req = createRequire(import.meta.url);
-    const cambiumPkg = req.resolve('@redwood-labs/cambium/package.json');
+    // #291: `resolveFrom` re-bases the sibling-link walk. Production never
+    // passes it (resolution walks this module's own ancestor node_modules,
+    // the npm-install layout link 3 exists to exercise). The tests pass a
+    // temp base so planting a fake package doesn't write into this module's
+    // real node_modules — a shared graph every concurrent resolveCompileRb
+    // caller reads, where a planted fake raced other tests mid-suite.
+    // `paths` must be an ARRAY when overridden — a bare string silently
+    // misses the override and falls through to this module's own walk.
+    const base = resolveFrom ? [resolveFrom] : undefined;
+    const cambiumPkg = req.resolve('@redwood-labs/cambium/package.json', base ? { paths: base } : undefined);
     const candidate = resolve(dirname(cambiumPkg), 'ruby/cambium/compile.rb');
     if (existsSync(candidate)) return candidate;
   } catch {

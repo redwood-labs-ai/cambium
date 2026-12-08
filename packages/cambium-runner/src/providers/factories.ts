@@ -81,6 +81,17 @@ export type OpenAICompatibleConfig = {
  * Build a full `CambiumProvider` for an OpenAI-compatible chat-completions
  * endpoint (`POST {baseUrl}/v1/chat/completions`).
  */
+// #317: RED-325's declared vocabulary (low|medium|high|xhigh|max) mapped
+// onto the OpenAI-compatible `reasoning_effort` wire vocabulary; the two
+// extra levels clamp to the wire's ceiling.
+const REASONING_EFFORT: Record<string, string> = {
+  low: 'low',
+  medium: 'medium',
+  high: 'high',
+  xhigh: 'high',
+  max: 'high',
+};
+
 export function openaiCompatible(config: OpenAICompatibleConfig): CambiumProvider {
   const toWire = normalizeModelName(config.modelName);
   const errorLabel = config.errorLabel ?? config.name;
@@ -122,6 +133,11 @@ export function openaiCompatible(config: OpenAICompatibleConfig): CambiumProvide
           { role: 'user', content: userContent },
         ],
       };
+      // #317: `effort` steers reasoning on OpenAI-compatible servers too
+      // (llama.cpp `reasoning_effort` — strict 400 on junk values, reasoning
+      // channel toggles). xhigh/max clamp to high: the wire vocabulary is
+      // low|medium|high.
+      if (opts.effort) body.reasoning_effort = REASONING_EFFORT[opts.effort];
       if (disableThinking) body.chat_template_kwargs = { enable_thinking: false };
       if (opts.jsonSchema && config.structuredOutputs?.()) {
         body.extra_body = { structured_outputs: { json: opts.jsonSchema } };
@@ -197,6 +213,8 @@ export function openaiCompatible(config: OpenAICompatibleConfig): CambiumProvide
         max_tokens: opts.max_tokens ?? 1200,
         messages,
       };
+      // #317: same forwarding as the single-shot body — see above.
+      if (opts.effort) body.reasoning_effort = REASONING_EFFORT[opts.effort];
       if (disableThinking) body.chat_template_kwargs = { enable_thinking: false };
       if (opts.tools.length > 0) {
         body.tools = opts.tools;
@@ -313,6 +331,8 @@ export function anthropicCompatible(config: AnthropicCompatibleConfig): CambiumP
     // is off the runner flattens upstream so this provider sees a single
     // string — keep the flag honest with that.
     supportsPromptCacheControl: config.cache !== false,
+    // The Messages API takes `tool_choice: {type: 'none'}` alongside `tools`.
+    supportsToolChoiceNone: true,
     fetchFailureHint: config.fetchFailureHint,
 
     async generateText(opts: GenerateTextOpts): Promise<GenerateResult> {
@@ -365,6 +385,7 @@ export function anthropicCompatible(config: AnthropicCompatibleConfig): CambiumP
         cache: config.cache,
         documents: opts.documents ?? [],
         cacheUserPrefix: opts.cachedPrefix,
+        toolChoice: opts.toolChoice,
       });
       const target = url();
       const h = headers();

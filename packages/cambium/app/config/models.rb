@@ -10,7 +10,7 @@
 # Names must match /\A[a-z][a-z0-9_]*\z/. Values must be literal provider-
 # prefixed model ids (contain `:`).
 
-default   "omlx:orinth-1.0-35b@q8_0"
+default   "omlx:glm-5.3-flash"
 fast      "omlx:nvidia/nemotron-3-nano-4b"
 embedding "omlx:bge-small-en"
 # Its max_tokens is a FLOOR: the ceiling in force is max(gen, this), so match

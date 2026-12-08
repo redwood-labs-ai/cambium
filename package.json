@@ -1,6 +1,6 @@
 {
   "name": "@redwood-labs/cambium",
-  "version": "0.14.1",
+  "version": "0.15.0",
   "description": "Rails for generation engineering — CLI for building reliable LLM programs with Cambium's Ruby DSL.",
   "license": "MIT",
   "author": {
@@ -53,24 +53,27 @@
     "audit:ages": "node scripts/check-dep-ages.mjs",
     "audit:ruby": "node scripts/check-ruby-deps.mjs",
     "audit:ruby-compat": "node scripts/check-ruby-compat.mjs",
-    "audit:all": "npm run audit:ages && npm run audit:ruby && npm run audit:ruby-compat",
-    "pre-publish-check": "node scripts/pre-publish-check.mjs"
+    "audit:all": "npm run audit:ages && npm run audit:ruby && npm run audit:ruby-compat && npm run audit:paths",
+    "pre-publish-check": "node scripts/pre-publish-check.mjs",
+    "audit:paths": "node scripts/check-test-paths.mjs"
   },
   "dependencies": {
-    "@redwood-labs/cambium-runner": "0.14.1",
+    "@redwood-labs/cambium-runner": "0.15.0",
     "dotenv": "17.4.2",
-    "smol-toml": "1.7.2",
+    "smol-toml": "1.9.1",
     "tsx": "4.21.0"
   },
   "devDependencies": {
     "typescript": "5.9.3",
-    "vitest": "3.2.7"
+    "vite": "7.3.8",
+    "vitest": "4.1.12"
   },
   "overrides": {
     "@napi-rs/canvas": "1.0.3",
-    "fast-uri": "3.1.7",
+    "fast-uri": "3.1.9",
     "get-tsconfig": "4.14.1",
     "postcss": "8.5.26",
-    "vite": "7.3.6"
+    "tinyexec": "1.3.1",
+    "vite": "7.3.8"
   }
 }

@@ -51,10 +51,19 @@ effort "high"
 
 - **Values (closed):** `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. Any other value
   is a compile error.
-- **Anthropic-only:** `effort` is a compile error unless the primary `model` id carries
-  the `anthropic:` prefix. It is an Anthropic Messages-API control with no analogue on the
-  OpenAI-compatible (`omlx:`) or Ollama paths — the check gives a local pointer at compile
-  time instead of a provider 400 at run time.
+- **Provider gate (#317):** `effort` is a compile error unless the primary `model` id
+  carries the `anthropic:` or `omlx:` prefix. On Anthropic effort-models it is the
+  Messages-API steering control; on `omlx:` (OpenAI-compatible) it is forwarded as
+  `reasoning_effort` on the wire, with `xhigh`/`max` clamped to the wire ceiling `high`.
+  Any other provider refuses — there the value could never apply, so it's a pure
+  mistake and the check gives a local pointer at compile time instead of a provider 400
+  at run time.
+- **Mixed fallback chains warn (#301):** a fallback leg that can't honor `effort` is
+  legal (RED-421 degrades are deliberate), so the compiler warns on stderr naming the
+  specific leg — `effort: 'max' applies to '<primary>' but not to fallback[0] '<id>'` —
+  instead of erroring. `anthropic:` and `omlx:` legs are silent; the IR JSON on stdout
+  stays clean. The warning lives in `compile.rb` rather than `cli/lint.mjs` because only
+  the compiler sees alias-resolved fallback ids.
 - **Wire behavior:** on an effort-model the runner sends `output_config: { effort: … }`
   alongside `thinking: { type: "adaptive" }`. `max_tokens` is sent unchanged — it is a
   required field on every Anthropic model, effort-model or not. See [[N - Model Identifiers]] and

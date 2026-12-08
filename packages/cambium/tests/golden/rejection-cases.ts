@@ -53,11 +53,13 @@ end
     expectClass: 'CompileError',
     expectMessage: "is not valid. Must be one of: low, medium, high, xhigh, max.",
   },
+  // #317: omlx now honors effort (forwarded as reasoning_effort), so the
+  // refusal targets a provider that genuinely can't steer — ollama.
   {
-    name: 'effort: paired with a non-Anthropic model',
+    name: 'effort: paired with a non-Anthropic, non-omlx model',
     dsl: `
 class TestGen < GenModel
-  model "omlx:stub"
+  model "ollama:stub"
   system "inline"
   effort :high
   returns do
@@ -71,7 +73,7 @@ class TestGen < GenModel
 end
 `.trim(),
     expectClass: 'CompileError',
-    expectMessage: "can only be used with an Anthropic model",
+    expectMessage: "can only be used with an Anthropic or omlx model",
   },
 
   // ── returns block ─────────────────────────────────────────────────────────

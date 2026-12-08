@@ -33,17 +33,27 @@ const REAL_DEV_COMPILE_RB = resolve(
 // package right here — the first node_modules Node will check — lets
 // us exercise link 3 with a real (uncommitted, gitignored) npm-install
 // layout instead of mocking node:module.
-const FAKE_SIBLING_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), 'node_modules', '@redwood-labs', 'cambium');
-const FAKE_SIBLING_COMPILE_RB = join(FAKE_SIBLING_ROOT, 'ruby', 'cambium', 'compile.rb');
+// #291: the fake sibling lives in a per-test temp dir, NOT in this
+// module's own node_modules — planting there raced every concurrent
+// resolveCompileRb caller in the suite (the fake sat on the shared
+// resolution graph mid-run). `resolveCompileRb`'s `resolveFrom` param
+// re-bases the sibling-link walk onto the temp dir instead.
+let fakeSiblingBase = '';
+let FAKE_SIBLING_ROOT = '';
+let FAKE_SIBLING_COMPILE_RB = '';
 
-function plantFakeSibling(): void {
+function plantFakeSibling(): string {
+  fakeSiblingBase = mkdtempSync(join(tmpdir(), 'cambium-fake-sibling-'));
+  FAKE_SIBLING_ROOT = join(fakeSiblingBase, 'node_modules', '@redwood-labs', 'cambium');
+  FAKE_SIBLING_COMPILE_RB = join(FAKE_SIBLING_ROOT, 'ruby', 'cambium', 'compile.rb');
   mkdirSync(join(FAKE_SIBLING_ROOT, 'ruby', 'cambium'), { recursive: true });
   writeFileSync(join(FAKE_SIBLING_ROOT, 'package.json'), JSON.stringify({ name: '@redwood-labs/cambium', version: '0.0.0-test' }));
   writeFileSync(FAKE_SIBLING_COMPILE_RB, '# fake sibling compile.rb fixture for #242 tests\n');
+  return fakeSiblingBase;
 }
 
 function removeFakeSibling(): void {
-  rmSync(resolve(dirname(fileURLToPath(import.meta.url)), 'node_modules'), { recursive: true, force: true });
+  if (fakeSiblingBase) rmSync(fakeSiblingBase, { recursive: true, force: true });
 }
 
 describe('resolveCompileRb (#242)', () => {
@@ -66,8 +76,8 @@ describe('resolveCompileRb (#242)', () => {
   });
 
   it('link 3 beats link 4: createRequire sibling wins over the dev fallback', () => {
-    plantFakeSibling();
-    const result = resolveCompileRb();
+    const base = plantFakeSibling();
+    const result = resolveCompileRb(undefined, base);
     expect(result).toBe(FAKE_SIBLING_COMPILE_RB);
     expect(result).not.toBe(REAL_DEV_COMPILE_RB);
   });

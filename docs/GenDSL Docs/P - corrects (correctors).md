@@ -35,6 +35,7 @@ corrects :b, max_attempts: 3             # :a keeps 1, :b gets 3
 - `currency` — normalizes currency amounts.
 - `citations` — verifies `grounded_in` quote fidelity (auto-registered when `grounded_in` is declared; also usable directly).
 - `field_values` — verification-only (RED-392). Cross-checks each structured output field value against the grounding document text (normalized substring match). Auto-invoked when `grounded_in verify: :field_values` is declared; also usable directly via `corrects :field_values`, but only does useful work when a grounding document is in context (otherwise every field fails). See [[P - grounded_in]] for the matcher's limitations.
+- `tool_values` — verification-only (#274). Cross-checks each **numeric** output leaf against the numbers the run's own successful tool dispatches returned (numeric equality with a relative epsilon, not substring match). Non-numeric leaves are skipped, never failed. Auto-invoked by `grounded_in_tools` on `mode :agentic` gens; declare it directly only to re-verify after a repair. Empty corpus ⇒ skips rather than failing, and the trace row names which of three situations applied.
 
 ## Custom app correctors (RED-275)
 
@@ -82,7 +83,7 @@ await runGen({
 
 Precedence (low → high, later wins on name collision):
 
-1. Framework `builtinCorrectors` (`math`, `dates`, `currency`, `citations`, `field_values`)
+1. Framework `builtinCorrectors` (`math`, `dates`, `currency`, `citations`, `field_values`, `tool_values`)
 2. Legacy `registerAppCorrectors` map (deprecated; kept for back-compat)
 3. `opts.correctors` — the caller's map
 4. Engine-sibling correctors auto-discovered under `<engineDir>/*.corrector.ts`

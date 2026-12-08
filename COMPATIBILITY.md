@@ -82,6 +82,26 @@ break; recorded here because §1 is the surface an author checks before upgradin
 a `.cmb.rb`, and in `CHANGELOG.md` because that is how anyone finds out at all
 (DEC-010).
 
+`grounded_in_tools` (#274) — a new top-level `GenModel` keyword for `mode :agentic`
+ gens: it verifies numeric output values against the tool results the run's own
+ agentic loop dispatched, instead of against a grounding document. Additive on
+ this surface: no keyword renamed, no kwarg's meaning changed, no accepted value
+ set narrowed. It is a **sibling** of `grounded_in` rather than a new `verify:`
+ value on it, because `grounded_in`'s positional source must resolve to non-empty
+ `ir.context[source]` (the runner fails the run with `GroundingMissing` otherwise)
+ and tool results are not a context key — so `grounded_in` is untouched, byte for
+ byte. Its IR counterpart (`policies.tool_grounding`) takes the
+ absent-when-unset shape §2 prefers, so a gen that never declares it compiles
+ byte-identically.
+
+Two new trace step types ship with it (§4): `GroundingToolValueCheck` and
+`GroundingToolValueCheckAfterRepair`. The existing `ValidateAfterGroundingValues`
+row is **reused** with one added `meta` key (`subject: "tool_values"`) rather than
+overloaded — §4 makes changing an existing type's payload shape or what its `ok`
+means a MAJOR break, and the grounding rows' documented meaning is "appears in the
+grounding *document*". Swapping that haystack out from under them would have been
+exactly that break.
+
 `describe` (#196) — a new top-level `GenModel` keyword: a one-line, class-level,
 machine-readable description of what the gen does, for a self-description
 surface (`/v1/gens`, MCP `tools/list`, a shim `--catalog`) to read instead of the
@@ -330,6 +350,9 @@ failure that text exists to prevent.
 | Release | Surface | Widened meaning | What an out-of-tree implementation must do |
 |---------|---------|-----------------|--------------------------------------------|
 | `[Unreleased]` (#228) | `CambiumProvider.supportsPromptCacheControl` (provider-author contract, surface 5) | Previously it gated forwarding of `GenerateTextOpts.cachedPrefix` only — the documented wording was method-specific. It now **also** gates `GenerateWithToolsOpts.cachedPrefix`, so a provider that sets the flag receives `cachedPrefix` on the agentic (`generateWithTools`) path as well. Carried by the additive field `GenerateWithToolsOpts.cachedPrefix` (`providers/types.ts`, re-exported from `index.ts`) — permitted under surface 5, and the mechanism by which the flag's meaning widened. | Consume `cachedPrefix` in **both** `generateText` and `generateWithTools`. A provider that sets the flag and handles it only in `generateText` will **silently drop the prefix** — the entire document and context payload — on every agentic run: no error, no trace signal, just a model answering without the material it was supposed to read. No in-tree provider is affected (`anthropicCompatible` handles both; `openaiCompatible` leaves the flag false, so the runner folds the prefix into the first user message upstream and the provider sees one string, unchanged). |
+| `[Unreleased]` (#296) | `entry.source` in gen + pipeline IR (surface 2, IR JSON shape) | The field kept its job — "where the gen lives" — but its meaning widened from *the raw argv path compile was given* to *workspace-relative when the gen sits under the compile cwd, raw only when outside it*. A gen compiled with an absolute in-workspace path (`cambium compile --out-dir`, compile-all) now ships `"source": "app/gens/x.cmb.rb"` where it used to ship `"/home/build/x/app/gens/x.cmb.rb"`. | Stop assuming the field is absolute or exists as-given on your disk. Join it against your workspace root (`resolve(workspaceRoot, ir.entry.source)`) before `existsSync`/`stat`, exactly as the runner's `findGenfileDir` / `resolveEngineDir` / `resolveSource` do. An implementation that `open()`ed `entry.source` directly keeps working *only* when it ran on the same box the IR was built on; off-box it was already reading the wrong file or none — this is why the widening is not a break under the "conforms and does less" reading. No in-tree consumer regressed: precompiled discovery anchors on the artifact's own location (#195), never `entry.source`. |
+
+| `[Unreleased]` | `GenerateWithToolsOpts.tools` on a turn that may not call a tool (provider-author contract, surface 5) | A forced-final turn, and every turn of a gen with `budget per_run: { max_calls: 0 }`, used to arrive with `tools: []`. On a provider that sets the new optional `CambiumProvider.supportsToolChoiceNone`, it now arrives with the gen's full tool list **and** the new optional field `GenerateWithToolsOpts.toolChoice: 'none'`, so the request keeps the cache prefix of the turns that may call a tool. Carried by the two additive fields. | Nothing, unless you set `supportsToolChoiceNone`. Then you must honor `toolChoice: 'none'` (send the tools and forbid a call); a provider that sets the flag and ignores the field lets the model call a tool on a turn the runner meant to be final. A provider without the flag gets `tools: []` exactly as before. In tree, `anthropicCompatible` sets the flag; `openaiCompatible` does not. |
 
 Entries stay in this register for one major line after the release that
 introduced them.

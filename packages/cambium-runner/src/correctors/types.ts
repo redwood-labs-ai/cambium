@@ -26,6 +26,20 @@ export type CorrectorContext = {
   document?: string;
   derivedDocument?: string;
   fields?: string[];
+  /**
+   * The gen's compiled output JSON Schema. Additive (#214-era, 2026-11-03):
+   * lets a deterministic corrector find its target paths from the contract
+   * itself instead of a hand-maintained field list that drifts when the gen
+   * changes. Correctors must treat it as read-only.
+   */
+  schema?: any;
+  /**
+   * #274: the numbers the run's own tools returned — the haystack for the
+   * `tool_values` corrector. Built by the runner from the successful tool
+   * dispatches recorded in the `AgenticTurn` trace rows. Additive and optional:
+   * absent for every corrector that does not read it.
+   */
+  toolNumbers?: number[];
 };
 
 export type CorrectorFn = (data: any, context: CorrectorContext) => CorrectorResult;
