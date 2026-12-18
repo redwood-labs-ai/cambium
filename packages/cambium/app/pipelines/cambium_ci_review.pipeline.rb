@@ -69,13 +69,24 @@ class CambiumCiReview < Pipeline
   step :analyze, gen: CambiumDiffAnalyzer, method: :analyze,
     with: { diff: bind(:input).diff }
 
-  # Stage 2: reason from the structured analysis plus the deterministic
-  # surface floor. The reviewer doesn't re-read the diff — Stage 1's
-  # key_excerpts give it concrete snippets to anchor concerns on. This is
-  # the design rationale for keeping the chain sequential vs fan-out:
-  # stage 1 distills, stage 2 reasons.
+  # Stage 2: judge, with the analysis, the deterministic surface floor, AND
+  # the diff itself.
+  #
+  # Stage 2 used to get only the analysis, on the theory that stage 1's
+  # key_excerpts were enough to anchor concerns on. They are not. The schema
+  # caps excerpts at 5 snippets of 5-15 lines, so on a 620-line diff the
+  # reviewer judged at most ~12% of the changed lines — and it showed:
+  # confident findings about code it never read (#320), and on PR #333 a
+  # review that asked twice for tests already in the diff because the byte
+  # cap had clipped the diff to 8 of 25 files and nothing consumed the
+  # `input_truncated` header (#336). The analysis still earns its place — it
+  # sets the risk framing and tells stage 2 where to look first. It just no
+  # longer decides what stage 2 is allowed to see. Cost: stage 2's prompt
+  # grows by the diff, so `:default` needs a 32k-plus context window — the
+  # MAX_BYTES cap and `budget tokens:` above are derived together with that
+  # in mind; re-derive all three as a unit.
   step :review, gen: CambiumPrReviewer, method: :review,
-    with: { analysis: bind(:analyze), surfaces: bind(:input).surfaces }
+    with: { analysis: bind(:analyze), surfaces: bind(:input).surfaces, diff: bind(:input).diff }
 
   def review(diff)
     # Empty body per the 1:1 stance (RED-374). The operator chain

@@ -38,9 +38,26 @@ Cost: ~80 tokens. Savings: 1,000+ tokens in avoided repairs.
 ## Semantics (normative)
 - Schema descriptions MUST be auto-generated from the TypeBox contract. Authors do not write them.
 - The description MUST include: field name, type, required/optional status.
+- A field with an `enum` or `const` MUST print its allowed values — `one of: …` after the required marker (#347). The model must meet the vocabulary in the first prompt, not in an AJV repair error.
 - Nested structures MUST be indented and shown inline.
 - The description is injected into both generate and repair system prompts.
 - The closing footer MUST reflect the schema's actual `additionalProperties` state per object level — it is derived from the schema, not hardcoded.
+
+## Allowed values (#347)
+
+An `enum`-typed field renders as:
+
+```
+- kind (string, required, one of: feature_key, event_type, decision, label)
+```
+
+Coverage and rules:
+- `enum` and `const` both print (`const` is a one-value list: `one of: MU`).
+- Enums inside array items render on the item line (`each item is a string, one of: x, y`); enums inside array-of-object items and nested objects render on their own field lines via the same recursion.
+- `anyOf`/`oneOf` variants contribute their values, merged across non-null variants — a TypeBox `Type.Union([Type.Literal(...), …])` (an `anyOf` of `const`s) and a nullable enum (`anyOf: [{type, enum}, {type: 'null'}]`) both print their vocabulary.
+- Lists longer than 20 values are cut with a count: the first 20, then `, and N more`.
+- A value holding spaces, commas, or quotes is JSON-quoted (`"two words"`); bare identifier-like values print bare.
+- A schema without any `enum`/`const` renders byte-identically to pre-#347 — the suffix is the only change, and only on fields that declare a vocabulary.
 
 ## Opt-in open shape (RED-211)
 

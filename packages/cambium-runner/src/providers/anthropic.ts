@@ -28,6 +28,8 @@
  * preserve cache stats as optional fields on the same usage object.
  */
 
+import { ProviderConnectionError, ProviderStreamFormatError } from './types.js';
+
 type Message = { role: string; content: string | null; tool_calls?: any[]; tool_call_id?: string };
 type TokenUsage = {
   prompt_tokens: number;
@@ -457,4 +459,231 @@ export function normalizeAnthropicMessagesResponse(
     usage,
     stop_reason: json?.stop_reason,
   };
+}
+
+
+// --- #345 (part 1): Anthropic SSE streaming consumer ------------------------
+
+/** A mid-stream `error` event from Anthropic (`type: "error"` payloads).
+ *  Typed so the dispatcher's fallback classifier can tell an API-side
+ *  stream failure (deterministic — retrying another candidate won't help)
+ *  from a socket-level death (ProviderConnectionError — transient).
+ *
+ *  Deliberately deterministic even though the same upstream overload can
+ *  arrive as a transient HTTP 529 on the batch path — the classification
+ *  thus depends on when the failure surfaces (#357 review S3, answered):
+ *  the error-event vocabulary mixes transient types (`overloaded_error`)
+ *  with permanent ones (`invalid_request_error`, `authentication_error`),
+ *  so a selective transient mapping would be a classification table that
+ *  drifts with the upstream API — deliberately NOT built (maintainer
+ *  posture: no new Anthropic-specific machinery). The dispatcher's
+ *  zero-delta rule already blocks fallback where double-emission is
+ *  dangerous; forgoing fallback on a zero-delta overload is an accepted
+ *  trade-off, revisited only on field data. */
+export class AnthropicStreamError extends Error {}
+
+/** Emitted content-block text from a buffered (non-streamed) JSON body —
+ *  the single-emission fallback path for servers that ignore `stream:`.
+ *  Mirrors the batch normalizer's text-block join exactly (other block
+ *  types ignored — thinking blocks stay out of user-visible content). */
+function bufferedTextBlocks(json: any): string {
+  if (!Array.isArray(json?.content)) return '';
+  return json.content
+    .filter((b: any) => b && b.type === 'text' && typeof b.text === 'string')
+    .map((b: any) => b.text)
+    .join('');
+}
+
+/**
+ * Consume an Anthropic Messages response that may be SSE (`stream: true`
+ * honored) or buffered JSON (server ignored the flag), emitting visible
+ * text deltas to `onDelta` as they arrive. Returns the same
+ * `{content: [...], usage, stop_reason}` shape the batch path produces, so
+ * `normalizeAnthropicMessagesResponse` stays the single normalization
+ * authority for both paths.
+ *
+ * Event vocabulary handled (everything else — `ping`, `message_stop`,
+ * `content_block_start/stop`, `thinking_delta`, `input_json_delta`,
+ * `signature_delta` — is skipped):
+ *   - `message_start`   → usage baseline (`input_tokens`, cache counters)
+ *   - `content_block_delta` with `delta.type === "text_delta"` → emit +
+ *     accumulate `delta.text`. `thinking_delta` is deliberately NOT
+ *     emitted: the batch path ignores thinking blocks ("don't leak them
+ *     into user-visible content"), and reasoning capture is #346's job.
+ *   - `message_delta`   → `delta.stop_reason` + cumulative
+ *     `usage.output_tokens` (the final count replaces the baseline's)
+ *   - `error`           → throws `AnthropicStreamError` (deterministic)
+ *
+ * Invariant (mirrors `CambiumProvider.generateTextStream`): on normal
+ * resolution the emitted deltas delivered the returned text content
+ * exactly once, in order — per-`text_delta` for SSE, single-emission for
+ * the buffered-JSON fallback. A socket-level read failure wraps as
+ * `ProviderConnectionError` (transient, fallback-eligible); an `error`
+ * event does not (deterministic).
+ */
+export async function consumeAnthropicSse(
+  res: Response,
+  onDelta?: (delta: string) => void,
+): Promise<any> {
+  const reader = res.body?.getReader?.();
+  if (!reader) {
+    // Minimal/stubbed Response without a body stream — buffered path.
+    const json = await res.json();
+    const text = bufferedTextBlocks(json);
+    if (text && onDelta) onDelta(text);
+    return json;
+  }
+  const decoder = new TextDecoder();
+  let buf = '';
+  let mode: 'sse' | 'json' | undefined;
+  let content = '';
+  let usageIn: any;
+  let usageOutFinal: number | undefined;
+  let stopReason: string | undefined;
+  const assemble = (): any => ({
+    content: content ? [{ type: 'text', text: content }] : [],
+    usage: usageIn
+      ? {
+          input_tokens: usageIn.input_tokens ?? 0,
+          output_tokens: usageOutFinal ?? usageIn.output_tokens ?? 0,
+          ...(usageIn.cache_creation_input_tokens != null
+            ? { cache_creation_input_tokens: usageIn.cache_creation_input_tokens }
+            : {}),
+          ...(usageIn.cache_read_input_tokens != null
+            ? { cache_read_input_tokens: usageIn.cache_read_input_tokens }
+            : {}),
+        }
+      : undefined,
+    stop_reason: stopReason,
+  });
+  const handleEvent = (parsed: any): void => {
+    switch (parsed?.type) {
+      case 'message_start':
+        if (parsed.message?.usage) usageIn = parsed.message.usage;
+        return;
+      case 'content_block_delta': {
+        const delta = parsed.delta;
+        if (delta?.type === 'text_delta' && typeof delta.text === 'string' && delta.text.length > 0) {
+          content += delta.text;
+          onDelta?.(delta.text);
+        }
+        return;
+      }
+      case 'message_delta':
+        if (typeof parsed.delta?.stop_reason === 'string') stopReason = parsed.delta.stop_reason;
+        if (parsed.usage?.output_tokens != null) usageOutFinal = Number(parsed.usage.output_tokens);
+        return;
+      case 'error':
+        throw new AnthropicStreamError(
+          `Anthropic stream error: ${parsed.error?.type ?? 'unknown'}: ${parsed.error?.message ?? '(no message)'}`,
+        );
+      default:
+        return; // ping / message_stop / content_block_start / content_block_stop / other delta kinds
+    }
+  };
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      if (mode === undefined) {
+        // Classify from the first meaningful bytes, same discipline as the
+        // OpenAI-compatible consumer: `:`/`data:`/`event:` prefixes are SSE;
+        // anything else is a buffered JSON body — where a parse failure is a
+        // ProviderStreamFormatError, NOT a silent empty resolve (#357 review
+        // round 4: the old `{`/`[`-only predicate sent e.g. a 200-with-HTML
+        // body down the SSE path, matched no data: lines, and resolved with
+        // empty content where the batch path errors).
+        const head = buf.replace(/^\s+/, '');
+        if (head !== '') {
+          mode =
+            head.startsWith(':') || head.startsWith('data:') || head.startsWith('event:')
+              ? 'sse'
+              : 'json';
+          if (mode === 'json') {
+            let rest = buf;
+            for (;;) {
+              const nx = await reader.read();
+              if (nx.done) break;
+              rest += decoder.decode(nx.value, { stream: true });
+            }
+            let json: any;
+            try {
+              json = JSON.parse(rest + decoder.decode());
+            } catch (parseErr) {
+              // #345 review: a corrupt buffered body is a contract violation,
+              // deterministic (the batch path's res.json() SyntaxError is
+              // untyped) — NOT a transient connection failure.
+              throw new ProviderStreamFormatError(
+                `Anthropic stream: unparseable buffered JSON body: ${(parseErr as Error).message ?? String(parseErr)}`,
+              );
+            }
+            const text = bufferedTextBlocks(json);
+            if (text && onDelta) onDelta(text);
+            return json;
+          }
+        }
+      }
+      let nl: number;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).replace(/\r$/, '');
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith('data:')) continue; // event:/id: lines, `:` comments, blanks
+        const payload = line.slice('data:'.length).trim();
+        if (!payload) continue;
+        let parsed: any;
+        try {
+          parsed = JSON.parse(payload);
+        } catch {
+          continue; // non-JSON data payload — nothing to accumulate
+        }
+        handleEvent(parsed);
+      }
+    }
+    buf += decoder.decode();
+    const tail = buf.trim();
+    if (tail.startsWith('data:')) {
+      const payload = tail.slice('data:'.length).trim();
+      if (payload) {
+        // #345 review: parse OUTSIDE the tolerance try — an unparseable
+        // unterminated line is skipped like the in-loop ones, but an
+        // `error` EVENT's data payload in the tail must still throw (a
+        // bare catch around handleEvent swallowed it, resolving with
+        // partial content — a silently-short answer).
+        // Tail-shape invariant: the loop above consumed every
+        // \n-terminated line (event:/id:/comment lines skipped THERE), so
+        // this tail is at most ONE unterminated line. A multi-line event
+        // (`event: error\ndata: {...}`, no trailing newline) therefore
+        // leaves the data line HERE — and it throws. A tail starting
+        // `event:` means the stream closed mid-event-line: the payload
+        // never arrived, there is nothing parseable, and the accumulated
+        // content resolves as-is.
+        let parsed: any;
+        try {
+          parsed = JSON.parse(payload);
+        } catch {
+          parsed = undefined;
+        }
+        if (parsed !== undefined) handleEvent(parsed);
+      }
+    }
+    // Residual (tracked in #359, folded into #345 part 2's serve-transport
+    // design): a clean close BEFORE `message_stop` resolves with whatever
+    // accumulated — no terminal-signal gating, unlike the ollama consumer's
+    // missing-`done` rule. Deliberate for part 1: gating on `message_stop`
+    // would assume every Anthropic-compatible gateway emits it.
+    return assemble();
+  } catch (err) {
+    try {
+      await reader.cancel();
+    } catch {
+      /* best-effort cleanup */
+    }
+    if (err instanceof AnthropicStreamError) throw err; // deterministic — do NOT mask as connection
+    if (err instanceof ProviderStreamFormatError) throw err; // deterministic — corrupt wire data
+    if (err instanceof ProviderConnectionError) throw err;
+    throw new ProviderConnectionError(
+      `Anthropic connection failed: ${(err as Error).message ?? String(err)}`,
+    );
+  }
 }

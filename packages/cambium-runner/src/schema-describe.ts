@@ -2,6 +2,60 @@
  * Auto-generate a human-readable schema description from a TypeBox/JSON Schema object.
  * Injected into the system prompt so the model knows the exact shape on the first try.
  */
+
+// #347: `schemaPromptBlock` printed a field with an `enum` as its type only —
+// the model never saw the allowed values and met them for the first time in
+// an AJV error inside a repair prompt (Amazon Ergo Bedrock run: a schema with
+// 11 enum fields, all 8 attempts failing validation on enum values, 71 errors
+// across two fields inside array items; every first answer wrong until
+// repaired, and the repair picks a value without the first call's context).
+// The vocabulary is now printed with the field. Long lists are cut with a
+// count so a 200-value enum can't bloat every prompt.
+const MAX_ENUM_VALUES_SHOWN = 20;
+
+/** Render one allowed value: bare tokens read cleanly in a prompt; anything
+ *  holding spaces, commas, or quotes is JSON-quoted so the list stays
+ *  unambiguous. */
+function formatAllowedValue(v: any): string {
+  if (typeof v === 'string' && /^[A-Za-z0-9_.\-]+$/.test(v)) return v;
+  return JSON.stringify(v);
+}
+
+function formatAllowedValues(values: any[]): string {
+  const shown = values.slice(0, MAX_ENUM_VALUES_SHOWN).map(formatAllowedValue).join(', ');
+  const rest = values.length - Math.min(values.length, MAX_ENUM_VALUES_SHOWN);
+  return rest > 0 ? `${shown}, and ${rest} more` : shown;
+}
+
+/** The `enum` / `const` on a schema node itself, as a one-element-or-more
+ *  list of allowed values (empty when the node declares neither). */
+function directAllowedValues(prop: any): any[] {
+  if (!prop || typeof prop !== 'object') return [];
+  if (Array.isArray(prop.enum) && prop.enum.length > 0) return prop.enum;
+  if (prop.const !== undefined) return [prop.const];
+  return [];
+}
+
+/** #347: merge the allowed values across the non-null variants of an
+ *  anyOf/oneOf — TypeBox compiles `Type.Union([Type.Literal(...), ...])` to
+ *  `anyOf` of `const` variants, and a nullable enum arrives as
+ *  `anyOf: [{type, enum}, {type: 'null'}]`. A union of enums is one list; a
+ *  lone const is a one-value list. */
+function allowedValuesFromVariants(variants: any[]): any[] {
+  const values: any[] = [];
+  for (const v of variants ?? []) {
+    if (!v || v.type === 'null') continue;
+    for (const cand of directAllowedValues(v)) {
+      if (!values.some(x => JSON.stringify(x) === JSON.stringify(cand))) values.push(cand);
+    }
+  }
+  return values;
+}
+
+function allowedSuffix(values: any[]): string {
+  return values.length > 0 ? `, one of: ${formatAllowedValues(values)}` : '';
+}
+
 export function describeSchema(schema: any, indent = 0): string {
   const lines: string[] = [];
   const prefix = '  '.repeat(indent);
@@ -24,11 +78,11 @@ function describeField(key: string, prop: any, req: string, indent: number): str
   const lines: string[] = [];
 
   if (prop.type === 'string') {
-    lines.push(`${prefix}- ${key} (string, ${req})`);
+    lines.push(`${prefix}- ${key} (string, ${req}${allowedSuffix(directAllowedValues(prop))})`);
   } else if (prop.type === 'number') {
-    lines.push(`${prefix}- ${key} (number, ${req})`);
+    lines.push(`${prefix}- ${key} (number, ${req}${allowedSuffix(directAllowedValues(prop))})`);
   } else if (prop.type === 'boolean') {
-    lines.push(`${prefix}- ${key} (boolean, ${req})`);
+    lines.push(`${prefix}- ${key} (boolean, ${req}${allowedSuffix(directAllowedValues(prop))})`);
   } else if (prop.type === 'array') {
     const itemDesc = describeArrayItem(prop.items);
     lines.push(`${prefix}- ${key} (array, ${req}): ${itemDesc}`);
@@ -40,14 +94,17 @@ function describeField(key: string, prop: any, req: string, indent: number): str
       if (nested) lines.push(nested);
     }
   } else if (prop.type === 'object' && prop.properties) {
-    lines.push(`${prefix}- ${key} (object, ${req}):`);
+    // Nested fields route through describeSchema → describeField, so their
+    // enums render there (#347); an enum on the object node itself is
+    // pathological but cheap to honor.
+    lines.push(`${prefix}- ${key} (object, ${req}${allowedSuffix(directAllowedValues(prop))}):`);
     const nested = describeSchema(prop, indent + 1);
     if (nested) lines.push(nested);
   } else if (Array.isArray(prop.type)) {
     // Union types like ["number", "null"]
     const types = prop.type.filter((t: string) => t !== 'null');
     const nullable = prop.type.includes('null') ? ', nullable' : '';
-    lines.push(`${prefix}- ${key} (${types.join('|')}${nullable}, ${req})`);
+    lines.push(`${prefix}- ${key} (${types.join('|')}${nullable}, ${req}${allowedSuffix(directAllowedValues(prop))})`);
   } else if (prop.anyOf || prop.oneOf) {
     // Union via anyOf/oneOf (TypeBox Optional generates this)
     const variants = (prop.anyOf ?? prop.oneOf) as any[];
@@ -59,7 +116,10 @@ function describeField(key: string, prop: any, req: string, indent: number): str
         return '?';
       })
       .filter(Boolean);
-    lines.push(`${prefix}- ${key} (${types.join('|')}, ${req})`);
+    // #347: the allowed values live ON the variants (a TypeBox Literal union
+    // is `anyOf` of `const`s; a nullable enum is `anyOf: [{enum}, null]`).
+    const values = allowedValuesFromVariants(variants);
+    lines.push(`${prefix}- ${key} (${types.join('|')}, ${req}${allowedSuffix(values)})`);
   } else {
     lines.push(`${prefix}- ${key} (${prop.type ?? 'unknown'}, ${req})`);
   }
@@ -69,10 +129,14 @@ function describeField(key: string, prop: any, req: string, indent: number): str
 
 function describeArrayItem(items: any): string {
   if (!items) return 'any[]';
-  if (items.type === 'string') return 'each item is a string';
-  if (items.type === 'number') return 'each item is a number';
+  if (items.type === 'string') return `each item is a string${allowedSuffix(directAllowedValues(items))}`;
+  if (items.type === 'number') return `each item is a number${allowedSuffix(directAllowedValues(items))}`;
   if (items.type === 'object') return 'each item is an object (see below)';
-  return `each item is ${items.type ?? 'unknown'}`;
+  // #347: a scalar enum item declares its vocabulary right here — object
+  // items recurse through describeSchema and render theirs there. Non-enum
+  // schemas keep the exact pre-#347 rendering (boolean and anything else
+  // fall through to the generic line, suffix empty).
+  return `each item is ${items.type ?? 'unknown'}${allowedSuffix(directAllowedValues(items))}`;
 }
 
 /**

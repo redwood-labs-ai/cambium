@@ -19,6 +19,9 @@ import {
   handleRepair,
   handleValidate,
   NO_JSON_REASK_DIRECTIVE,
+  type GenerateTextDispatchOpts,
+  type GenerateTextFn,
+  type JsonExtractSink,
 } from './step-handlers.js';
 import { extractSignals } from './signals.js';
 import { evaluateTriggers } from './triggers.js';
@@ -415,6 +418,245 @@ export function makeGenerateText(providerRegistry: ProviderRegistry, traceSteps:
  };
 }
 
+/**
+ * #345 (part 1): the streaming dispatch counterpart of `makeGenerateText`.
+ * Mirrors its skeleton — document gates, mock short-circuit, RED-421
+ * candidate loop, ModelFallback trace steps, cached-prefix folding, the
+ * forwarded provider opts — so the two cannot drift. The differences are
+ * all streaming-specific:
+ *
+ *   1. `onDelta` receives the visible answer content as it dispatches.
+ *      Providers implementing `generateTextStream` stream natively;
+ *      providers that don't fall back to batch `generateText` and emit the
+ *      full text as a single delta — same result, minus the increments.
+ *      (Unlike `decide` — #275 DEC-006 errors on the missing method — batch
+ *      `generateText` is the exact semantics here, so there is no silent
+ *      downgrade to prevent.)
+ *   2. Fallback eligibility gains the zero-delta rule: once a delta has
+ *      reached the caller it cannot be retracted, so a candidate that
+ *      emitted anything is terminal on failure — retrying would interleave
+ *      two answers into one stream. Pre-stream failures (zero deltas) fall
+ *      back exactly as the batch path does.
+ *   3. The forwarded provider opts are built from the shared
+ *      `GenerateTextDispatchOpts` type — a field added to the dispatch
+ *      contract cannot go unforwarded in one Fn while the other keeps it
+ *      (#299's failure mode, made structural).
+ *
+ * Pipeline steps and serve mode stay BATCH in part 1: streaming gets wired
+ * end-to-end (serve transport → dispatcher → provider) in part 2, per #345's
+ * scoping decision — only the final generate step streams, so
+ * `contract_check`'s parse-retry and `policy_check`'s verdict-merge remain
+ * single-shot.
+ */
+export function makeGenerateTextStream(providerRegistry: ProviderRegistry, traceSteps: any[]) {
+  return async function generateTextStream(
+    opts: GenerateTextDispatchOpts,
+    onDelta: (delta: string) => void,
+  ): Promise<GenerateResult & { modelUsed?: string }> {
+    const documents = opts.documents ?? [];
+
+    // RED-427 follow-up: mirror of the batch path's primary document gate —
+    // runs BEFORE the mock short-circuit so `--mock` cannot green-light a
+    // document-bearing config that would fail in production (RED-323).
+    if (documents.length > 0) {
+      const { provider: primaryPrefix } = parseModelId(opts.model);
+      const primaryProvider = providerRegistry.get(primaryPrefix);
+      // Only gate a resolvable provider; unknown prefixes surface as the
+      // "unknown model provider" error in the candidate loop.
+      if (primaryProvider && !primaryProvider.supportsDocuments) {
+        const kinds = [...new Set(documents.map(d => d.kind))].join(', ');
+        throw new Error(
+          `Provider "${primaryPrefix}" does not support native document input (kinds: ${kinds}). ` +
+          `Switch to an anthropic: model, or pre-extract text and pass it as a plain string.`
+        );
+      }
+    }
+
+    // Mock short-circuit: same prompt reconstruction as the batch path
+    // (AUD-001). The mock answer arrives in one piece — one delta (#345 pin).
+    if (process.env.CAMBIUM_ALLOW_MOCK === '1') {
+      const mockPrompt = opts.cachedPrefix
+        ? `${opts.prompt}\n\n${opts.cachedPrefix}`
+        : opts.prompt;
+      const text = mockGenerate(mockPrompt, opts.jsonSchema);
+      if (text) onDelta(text);
+      return { text };
+    }
+
+    const candidates = [opts.model, ...(opts.fallbacks ?? [])];
+    let lastErr: unknown;
+
+    for (let i = 0; i < candidates.length; i++) {
+      const modelId = candidates[i];
+      const { provider: prefix, name } = parseModelId(modelId);
+      const disableThinking = resolveDisableThinking(name, opts.modelOptions);
+
+      const provider = providerRegistry.get(prefix);
+      if (!provider) {
+        throw new Error(
+          `Unknown model provider "${prefix}". Known providers: ${providerRegistry.names().join(', ')}.`,
+        );
+      }
+
+      // RED-323/RED-421: per-candidate document gate — mirrors batch; a
+      // fallback that doesn't support documents fails the same way rather
+      // than silently dropping them.
+      if (documents.length > 0 && !provider.supportsDocuments) {
+        const kinds = [...new Set(documents.map(d => d.kind))].join(', ');
+        throw new Error(
+          `Provider "${prefix}" does not support native document input (kinds: ${kinds}). ` +
+          `Switch to an anthropic: model, or pre-extract text and pass it as a plain string.`
+        );
+      }
+
+      // RED-421: ModelFallback trace step BEFORE trying a fallback — same
+      // shape as the batch path so trace readers cannot tell them apart.
+      if (i > 0) {
+        traceSteps.push({
+          type: 'ModelFallback',
+          ok: true,
+          meta: {
+            attempted: candidates[i - 1],
+            fallback_to: modelId,
+            error_class: isTransientProviderError(lastErr) ? 'transient' : 'deterministic',
+            reason: lastErr instanceof Error ? lastErr.message.slice(0, 300) : String(lastErr),
+          },
+        });
+      }
+
+      // Cached-prefix folding — byte-identical to the batch path: cache-aware
+      // providers get the structured split; everyone else gets the legacy
+      // `<prompt>\n\n<prefix>` concatenation.
+      const rawPrefix = opts.cachedPrefix;
+      const passPrefix = rawPrefix && provider.supportsPromptCacheControl;
+      const effectivePrompt = passPrefix
+        ? opts.prompt
+        : (rawPrefix ? `${opts.prompt}\n\n${rawPrefix}` : opts.prompt);
+
+      const providerOpts = {
+        model: name,
+        system: opts.system,
+        prompt: effectivePrompt,
+        max_tokens: opts.max_tokens,
+        temperature: opts.temperature,
+        // #299: forwarded unconditionally, exactly like the batch path.
+        effort: opts.effort,
+        jsonSchema: opts.jsonSchema,
+        documents,
+        modelOptions: { disable_thinking: disableThinking },
+        cachedPrefix: passPrefix ? rawPrefix : undefined,
+      };
+
+      // #345: the zero-delta rule — `emitted` counts delivered content;
+      // once positive this candidate is terminal on failure (see doc).
+      let emitted = 0;
+      const countingOnDelta = (delta: string): void => {
+        emitted += delta.length;
+        onDelta(delta);
+      };
+
+      try {
+        const result = provider.generateTextStream
+          ? await provider.generateTextStream(providerOpts, countingOnDelta)
+          : await (async () => {
+              // #345: no streaming method — batch semantics, single delta.
+              // Routed through countingOnDelta so `emitted` stays honest:
+              // harmless today (nothing can fail after this emission), but a
+              // future post-emission failure path would otherwise slip past
+              // the zero-delta rule (#357 review nit).
+              const batch = await provider.generateText(providerOpts);
+              if (batch.text) countingOnDelta(batch.text);
+              return batch;
+            })();
+        // Surface which model actually produced the result — mirrors batch.
+        return { ...result, modelUsed: modelId };
+      } catch (err: any) {
+        lastErr = err;
+        // #345: fallback only when NOTHING was delivered AND the failure is
+        // transient — the zero-delta rule gates the batch path's condition.
+        // A deterministic error, an exhausted candidate list, or any already-
+        // emitted delta all fall through to the terminal throw below.
+        if (emitted === 0 && i < candidates.length - 1 && isTransientProviderError(err)) {
+          continue;
+        }
+        // AUD-F2: preserve the typed error as `cause` — mirrors batch.
+        const hint = provider.fetchFailureHint ?? `${prefix} fetch failed.`;
+        throw new Error(`${hint}\nOriginal error: ${err?.message ?? String(err)}`, { cause: err });
+      }
+    }
+
+    // Should not be reachable: the loop always throws or returns.
+    throw new Error('[cambium] generateTextStream: exhausted all model candidates without returning');
+  };
+}
+
+// ── #345 (part 2, slice 2): static streaming eligibility ────────────────
+
+/** Inputs for `isStreamEligibleFinalStep`. Everything the predicate needs
+ *  is statically known BEFORE the step loop runs — eligibility never
+ *  depends on runtime model behavior. */
+export interface StreamEligibilityInput {
+  ir: { mode?: string; policies?: any; steps?: any[] };
+  /** RED-312 replay: Generate never fires (the candidate is seeded from a
+   *  prior run), so there is nothing to stream. */
+  isReplay: boolean;
+  /** Whether the caller passed a `streamDeltas` hook. */
+  hasStreamHook: boolean;
+  /** Resolved corrector-declaration count (`ir.policies.correctors`). */
+  correctorDeclCount: number;
+}
+
+/**
+ * #345 (part 2): may the FINAL Generate step of this IR stream deltas?
+ *
+ * Conservative rule (issue #345 scoping, decision (a)): stream only when
+ * nothing downstream can replace the step's output. Deltas are irrevocable
+ * (part 1's invariant), so emitting deltas for an attempt that repair or
+ * correctors then discard would violate "deltas for the final accepted
+ * attempt only" — and whether an attempt is accepted is a runtime fact, so
+ * the rule is static: every disqualifier is knowable from the IR before
+ * execution, and validate outcomes are never consulted.
+ *
+ * Disqualifiers (each maps to a mechanism that can replace/adjust output):
+ *  - no hook, replay run, or agentic/decision mode (different dispatch)
+ *  - repair budget > 0 (DEFAULT 2): repair regeneration and the #273
+ *    no-JSON re-ask can replace the first attempt's output
+ *  - compound constraints / consistency extra passes: post-validation LLM
+ *    machinery rewrites or adjusts the output
+ *  - corrector decls: mutating correctors update `parsed` (RED-298 sweeps)
+ *  - grounding.require_citations: the citations corrector mutates `parsed`
+ *  - grounding.verify === 'field_values': runs regardless of require_citations
+ *    (RED-392; the DSL defaults require_citations to false) — the implicit
+ *    field_values corrector mutates `parsed` and fv errors drive a full
+ *    repair regeneration (`parsed = repair.parsed`)
+ *
+ * When this returns false and the caller passed a hook, the run stays
+ * fully batch — the hook simply never fires. A gen opts into streaming by
+ * declaring `max_repair_attempts: 0` (or `repair.max_attempts: 0`) and none
+ * of the other machinery.
+ */
+export function isStreamEligibleFinalStep(inp: StreamEligibilityInput): boolean {
+  if (!inp.hasStreamHook) return false;
+  if (inp.isReplay) return false;
+  const ir = inp.ir;
+  // Mirrors the dispatch branches exactly: agentic and decision have their
+  // own handlers; everything else reaches handleGenerate.
+  if (ir.mode === 'agentic' || ir.mode === 'decision') return false;
+  if (!Array.isArray(ir.steps) || ir.steps.length === 0) return false;
+  const finalStep = ir.steps[ir.steps.length - 1];
+  if (!finalStep || finalStep.type !== 'Generate') return false;
+  const policies = ir.policies ?? {};
+  // Same resolution order as the repair loop's own policy read.
+  const maxAttempts = policies.repair?.max_attempts ?? policies.max_repair_attempts ?? 2;
+  if (maxAttempts !== 0) return false;
+  if (policies.constraints?.compound !== undefined) return false;
+  if (policies.constraints?.consistency !== undefined) return false;
+  if (inp.correctorDeclCount > 0) return false;
+  if (policies.grounding?.require_citations === true) return false;
+  if (policies.grounding?.verify === 'field_values') return false; // RED-392: mutates + repair-regenerates without require_citations
+  return true;
+}
+
 type Message = { role: string; content: string | null; tool_calls?: any[]; tool_call_id?: string };
 
 
@@ -772,7 +1014,7 @@ function stripThinkingTokens(text: string): string {
   return text.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
 }
 
-export function extractJsonObject(text: string): any {
+export function extractJsonObject(text: string, sink?: JsonExtractSink): any {
   // Strip thinking tokens first, then any non-JSON preamble.
   const cleaned = stripThinkingTokens(text);
 
@@ -795,24 +1037,90 @@ export function extractJsonObject(text: string): any {
   let firstErr: any;
   for (const start of candidates) {
     if (end <= start) continue;
-    const slice = cleaned.slice(start, end + 1);
-    try {
-      return JSON.parse(slice);
-    } catch (err: any) {
-      if (!firstErr) firstErr = err;
-      // Trailing commas before a closer are the most common LLM JSON defect —
-      // strict JSON.parse rejects them and the whole run dies at the parse
-      // gate. Retry the same slice with structural `,<ws>}` / `,<ws>]`
-      // commas stripped (string contents are never touched).
-      const lenient = stripStructuralTrailingCommas(slice);
-      if (lenient !== slice) {
-        try {
-          return JSON.parse(lenient);
-        } catch { /* next candidate */ }
+
+    // #348 primary path: balanced-brace scan from this candidate. The old
+    // cut-to-last-`}` slice swallowed any trailing text holding a brace —
+    // a second object, a note with a `}` — and JSON.parse died with
+    // "Unexpected non-whitespace character after JSON"; the runner then
+    // sent ReaskForJson, which resent the WHOLE prompt (Amazon Ergo
+    // Bedrock run, 2026-12: 2 of 8 attempts, ~100k prompt tokens per
+    // re-ask, ~18% of the run's cost). The scan skips string contents and
+    // backslash escapes, so it finds the end of the first complete object;
+    // when several complete objects appear, the first one wins.
+    const balancedEnd = findBalancedObjectEnd(cleaned, start);
+    if (balancedEnd !== -1) {
+      const res = tryParseJsonSlice(cleaned.slice(start, balancedEnd + 1));
+      if (res.ok) {
+        if (sink) {
+          const tail = cleaned.slice(balancedEnd + 1).trim();
+          if (tail.length > 0) sink.trailingChars = tail.length;
+        }
+        return res.value;
       }
+      if (!firstErr) firstErr = res.err;
     }
+
+    // Fallback: the legacy cut-to-last-`}` slice. It still rescues a
+    // TRUNCATED response — the model never closed the top-level object,
+    // and the last `}` in the fragment closes a nested one, leaving a
+    // valid prefix (RED-174's ceiling gate exists because that rescue can
+    // under-report content; the rescue stays, the gate owns the risk).
+    // No sink report here: nothing was dropped — the model never finished.
+    const res = tryParseJsonSlice(cleaned.slice(start, end + 1));
+    if (res.ok) return res.value;
+    if (!firstErr) firstErr = res.err;
   }
   throw firstErr ?? new Error('No JSON object found in model output');
+}
+
+/** #348: index of the `}` that closes the object starting at `start`
+ *  (which must be `{`), counting brace depth while skipping string
+ *  contents and backslash escapes — a `}` inside a string value does not
+ *  close the object. Returns -1 when no balanced close exists before the
+ *  end of the text (truncated output — the caller falls back to the
+ *  legacy cut). */
+function findBalancedObjectEnd(text: string, start: number): number {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i++) {
+    const c = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (c === '\\') escaped = true;
+      else if (c === '"') inString = false;
+      continue;
+    }
+    if (c === '"') inString = true;
+    else if (c === '{') depth++;
+    else if (c === '}') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/** Strict parse, then the trailing-comma lenient retry (#348: factored
+ *  out of the candidate loop so both the balanced slice and the legacy
+ *  cut share it). Returns the parse, or the STRICT error when both fail —
+ *  the lenient failure is never the more informative one. */
+function tryParseJsonSlice(slice: string): { ok: true; value: any } | { ok: false; err: any } {
+  try {
+    return { ok: true, value: JSON.parse(slice) };
+  } catch (strictErr: any) {
+    // Trailing commas before a closer are the most common LLM JSON defect —
+    // strict JSON.parse rejects them and the whole run dies at the parse
+    // gate. Retry the same slice with structural `,<ws>}` / `,<ws>]`
+    // commas stripped (string contents are never touched).
+    const lenient = stripStructuralTrailingCommas(slice);
+    if (lenient !== slice) {
+      try {
+        return { ok: true, value: JSON.parse(lenient) };
+      } catch { /* lenient also failed — report the strict error */ }
+    }
+    return { ok: false, err: strictErr };
+  }
 }
 
 /** Remove commas that sit immediately before a `}`/`]` at JSON structure
@@ -955,6 +1263,15 @@ export interface RunGenOptions {
    *  and merged on top. Host wrappers set this to inject a custom
    *  backend (e.g. Honeycomb, Sentry) without a file-based plugin. */
   logSinks?: Record<string, LogSink>;
+  /** #345 (part 2, slice 2): optional streaming-delta hook. When set AND
+   *  the final Generate step passes `isStreamEligibleFinalStep` (static —
+   *  no runtime surprises), that step dispatches via
+   *  `makeGenerateTextStream` and each visible content fragment is delivered
+   *  here as it arrives; on resolution the hook has delivered the step's
+   *  `result.text` exactly once, in order (part 1's invariant). Every other
+   *  step stays batch; an ineligible run never fires the hook. Slice 3 wires
+   *  this to serve's SSE frames; library callers can pass it directly. */
+  streamDeltas?: (delta: string) => void;
   /** RED-305: Declares this invocation is a scheduled fire of the
    *  named schedule declaration. Shape: `schedule:<id>[@<iso_ts>]`
    *  — e.g. `schedule:morning_digest.analyze.daily@2026-04-22T09:00:00Z`.
@@ -1409,6 +1726,10 @@ export async function runGen(opts: RunGenOptions): Promise<RunGenResult> {
   // RED-421: pass trace.steps so the dispatchers can push ModelFallback steps
   // inline (the array reference is stable for the lifetime of this runGen call).
   const generateText = makeGenerateText(providerRegistry, trace.steps);
+  // #345 (part 2, slice 2): the streaming counterpart — same registry, same
+  // trace steps (ModelFallback rows). Only the eligible final step dispatches
+  // through it; everyone else keeps the batch Fn above.
+  const generateTextStream = makeGenerateTextStream(providerRegistry, trace.steps);
   const generateWithTools = makeGenerateWithTools(providerRegistry, trace.steps);
   const decide = makeDecide(providerRegistry, trace.steps);
 
@@ -1960,6 +2281,18 @@ export async function runGen(opts: RunGenOptions): Promise<RunGenResult> {
   // nothing complete was produced.
   let ceilingHit: { ceiling: number; declared: boolean; source: string } | undefined;
 
+  // #345 (part 2, slice 2): static streaming eligibility — computed ONCE,
+  // before the loop. The rule and its disqualifiers are documented on
+  // `isStreamEligibleFinalStep`; an ineligible run simply never fires the
+  // hook (fully batch, byte-identical behavior).
+  const finalStep = ir.steps[ir.steps.length - 1];
+  const streamEligible = isStreamEligibleFinalStep({
+    ir,
+    isReplay,
+    hasStreamHook: opts.streamDeltas !== undefined,
+    correctorDeclCount: correctorDecls.length,
+  });
+
   for (const step of ir.steps) {
     if (step.type !== 'Generate') {
       trace.steps.push({ type: step.type, id: step.id, ok: false, errors: [{ message: `Unknown step type: ${step.type}` }] });
@@ -2048,7 +2381,19 @@ export async function runGen(opts: RunGenOptions): Promise<RunGenResult> {
       raw = gen.raw;
       parsed = gen.parsed;
     } else {
-      const gen = await handleGenerate(step, ir, schema, generateText, extractJsonObject, { documents, groundingTextByKey });
+      // #345 (part 2, slice 2): the final Generate step dispatches through
+      // the streaming Fn when the hook is set AND the static predicate
+      // passed. Reference equality with `finalStep` is exact (IR objects are
+      // distinct per step). Every other call site in this loop (re-ask,
+      // repair, compound, extra passes) keeps the batch Fn by construction —
+      // and the predicate disqualifies runs where those could fire at all.
+      const streamHook = opts.streamDeltas;
+      const genFn: GenerateTextFn =
+        streamEligible && step === finalStep && streamHook
+          ? (genOpts: GenerateTextDispatchOpts) =>
+              generateTextStream(genOpts, streamHook)
+          : generateText;
+      const gen = await handleGenerate(step, ir, schema, genFn, extractJsonObject, { documents, groundingTextByKey });
       postGenerateCandidate = gen.parsed ?? null;
       trace.steps.push(gen.result);
       budgetTrack(gen.result);
@@ -3582,6 +3927,10 @@ export interface RunGenFromIrOptions {
   firedBy?: string;
   /** Optional caller-provided log-sink overrides (parallel to runGen's). */
   logSinks?: Record<string, LogSink>;
+  /** #345 (part 2, slice 2): streamed-delta hook — pass-through to runGen.
+   *  See `RunGenOptions.streamDeltas` for the contract and the static
+   *  eligibility rule (`isStreamEligibleFinalStep`). */
+  streamDeltas?: (delta: string) => void;
   /** RED-312 replay: post-Generate candidate to resume from. When set,
    *  Generate (and the agentic tool loop) is skipped and the cheap tail
    *  runs against this value. The CLI `cambium replay` resolves this
@@ -3795,6 +4144,8 @@ export async function runGenFromIr(opts: RunGenFromIrOptions): Promise<RunGenFro
     sessionId: opts.sessionId,
     correctors: appCorrectors,
     logSinks: opts.logSinks,
+    // #345 (part 2, slice 2): streaming hook pass-through.
+    streamDeltas: opts.streamDeltas,
     firedBy: opts.firedBy,
     // RED-312: replay plumbing — when `candidate` is set, runGen skips
     // Generate and resumes the tail against it.

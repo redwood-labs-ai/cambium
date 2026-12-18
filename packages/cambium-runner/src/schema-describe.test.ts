@@ -208,6 +208,121 @@ describe('collectAdditionalProperties', () => {
   })
 })
 
+// #347: the schema prompt must print the allowed values of enum/const
+// fields. Until now a field with an enum printed as its type only, and the
+// model met the vocabulary for the first time in an AJV error inside a
+// repair prompt — Amazon Ergo (Bedrock): 11 enum fields, all 8 attempts in
+// one run failing validation on enum values, 71 errors across two fields
+// inside array items.
+describe('schema prompt enum/const values (#347)', () => {
+  it('top-level enum prints the allowed values (issue repro shape)', () => {
+    const schema = {
+      type: 'object',
+      required: ['kind'],
+      properties: { kind: { type: 'string', enum: ['feature_key', 'event_type', 'decision', 'label'] } },
+    };
+    expect(describeSchema(schema)).toContain(
+      'kind (string, required, one of: feature_key, event_type, decision, label)',
+    );
+  });
+
+  it('enum inside array items of objects — the shape that failed the run', () => {
+    const schema = {
+      type: 'object',
+      required: ['signals'],
+      properties: {
+        signals: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['kind'],
+            properties: { kind: { type: 'string', enum: ['a', 'b'] } },
+          },
+        },
+      },
+    };
+    const desc = describeSchema(schema);
+    expect(desc).toContain('signals (array, required): each item is an object (see below)');
+    expect(desc).toContain('kind (string, required, one of: a, b)');
+  });
+
+  it('enum inside a nested object', () => {
+    const schema = {
+      type: 'object',
+      properties: {
+        meta: {
+          type: 'object',
+          required: ['stage'],
+          properties: { stage: { type: 'string', enum: ['draft', 'final'] } },
+        },
+      },
+    };
+    expect(describeSchema(schema)).toContain('stage (string, required, one of: draft, final)');
+  });
+
+  it('nullable enum via anyOf with null prints the values', () => {
+    const schema = {
+      type: 'object',
+      required: ['note'],
+      properties: {
+        note: { anyOf: [{ type: 'string', enum: ['ok', 'warn'] }, { type: 'null' }] },
+      },
+    };
+    expect(describeSchema(schema)).toContain('one of: ok, warn');
+  });
+
+  it('const prints as the single allowed value', () => {
+    const schema = {
+      type: 'object',
+      required: ['ticker'],
+      properties: { ticker: { type: 'string', const: 'MU' } },
+    };
+    expect(describeSchema(schema)).toContain('ticker (string, required, one of: MU)');
+  });
+
+  it('TypeBox Literal union (anyOf of consts) merges into one list', () => {
+    const schema = Type.Object(
+      { v: Type.Union([Type.Literal('a'), Type.Literal('b')]) },
+      { required: ['v'] },
+    );
+    const desc = describeSchema(schema);
+    expect(desc).toContain('one of: a, b');
+  });
+
+  it('enum on scalar array items prints on the item line', () => {
+    const schema = {
+      type: 'object',
+      required: ['tags'],
+      properties: { tags: { type: 'array', items: { type: 'string', enum: ['x', 'y'] } } },
+    };
+    expect(describeSchema(schema)).toContain('tags (array, required): each item is a string, one of: x, y');
+  });
+
+  it('long enum lists are cut with a count', () => {
+    const values = Array.from({ length: 25 }, (_, i) => `v${i}`);
+    const schema = {
+      type: 'object',
+      properties: { k: { type: 'string', enum: values } },
+    };
+    const desc = describeSchema(schema);
+    expect(desc).toContain('v19, and 5 more');
+    expect(desc).not.toContain('v20,');
+  });
+
+  it('values holding spaces or commas are JSON-quoted', () => {
+    const schema = {
+      type: 'object',
+      properties: { k: { type: 'string', enum: ['plain', 'two words', 'a,b'] } },
+    };
+    expect(describeSchema(schema)).toContain('one of: plain, "two words", "a,b"');
+  });
+
+  it('enum-free schemas render byte-identically to pre-#347', () => {
+    const desc = describeSchema(Type.Object({ name: Type.String(), xs: Type.Array(Type.Boolean()) }))
+    expect(desc).toBe('- name (string, required)\n- xs (array, required): each item is boolean')
+  });
+});
+
 describe('additionalPropertiesState (AUD-230-003: nested properties-less open nodes)', () => {
   it('single nested Record inside an otherwise-closed schema classifies "mixed"', () => {
     const schema = Type.Object(

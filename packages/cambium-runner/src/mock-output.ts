@@ -52,6 +52,11 @@ function cannedDiffAnalysis(): string {
     risk_categories: ['new_dsl_primitive'],
     magnitude: 'small',
     files_changed: 2,
+    // Required since #320: the real stage 1 copies this from the review
+    // input's metadata header. The mock must carry it too, or every mock
+    // run fails stage-1 validation and the canned shape stops being
+    // shape-valid — which is the one thing this fixture exists to prevent.
+    input_truncated: false,
     key_excerpts: [],
   });
 }

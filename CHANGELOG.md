@@ -8,6 +8,74 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 _Nothing yet._
 
+## [0.16.0] — 2026-12-17 — The Conduit
+
+Cambium reviews itself: every PR lands with a verdict from a pipeline that runs the same
+orchestration layer users run, and this release is where that reviewer stopped being a fair-weather
+demo. Its failures were real and each one taught the system something. A review died at exactly
+300.8 seconds on a 58,088-token prompt — a buffered completion withholds its headers until the whole
+answer exists, and undici kills the wait at 300, so any prompt past ~33k tokens was guaranteed dead
+(#353). A verdict came back clean with 17 of 25 files unseen, because stage 2 judged stage 1's
+excerpts instead of the diff (#320/#336). And the osmos experiment ended in the sharpest lesson: a
+provider that accepted `reasoning_effort` per-request but rendered it as an advisory prompt hint,
+thought through its own token ceiling at every effort level, and returned empty content — the dial
+was a placebo by construction (#361). Each fix landed where the failure lived, and the pipeline now
+runs on Maya, a provider probed before wiring — schema handling, effort behavior, even the
+`/v1`-suffixed-secret trap the CI reviewer itself caught (#364).
+
+The other theme is the one the release is named for: deltas now flow end to end. The provider
+interface gained an optional `generateTextStream` — fragments arrive as they are produced, with an
+exactly-once/in-order contract pinned across SSE, NDJSON, and every fallback (#357) — and the runner
+threads them through the one place they are safe: the final Generate step of an eligible run, behind
+a deliberately conservative static rule (#360). The CI review pipeline is the stress test that
+justified both halves; serve-side SSE stays open for slice 3.
+
+Around the headline work, five fixes came out of real runs: enum values that the model met for the
+first time inside a repair prompt (#347), a JSON extractor whose trailing-text parse failures
+re-billed ~100k prompt tokens per re-ask (#348), the undici wall above, the reviewer's evidence
+binding, and an `input_truncated` rule made one-directional (#355). Every one traces to a recorded
+production failure, and every fix to the place it broke.
+
+### Added
+
+- **Optional `generateTextStream` provider method (#357 — #345 part 1).** The provider interface gains an optional `generateTextStream(opts, onDelta)`: the same opts and `Promise<GenerateResult>` contract as `generateText`, plus a callback invoked with each visible content fragment as it arrives. Contract, pinned by tests: when the call resolves normally, the emitted deltas equal `result.text` exactly once, in order — across SSE/NDJSON deltas, or as a single emission on the fallback paths (a server that ignores `stream:`, the reasoning-channel rescue). Reasoning-channel text is never emitted while streaming (thinking blocks stay out of user-visible content); mid-stream failure keeps the already-delivered deltas (irrevocable) and surfaces the typed error. Out-of-tree providers that don't implement it keep type-checking; the widening is registered in `COMPATIBILITY.md` § runner library API.
+
+- **Runner streaming threading — slice 2 of #345 part 2**: an optional `streamDeltas` hook on `RunGenOptions`/`RunGenFromIrOptions`, and the static eligibility rule `isStreamEligibleFinalStep` (exported, with its `StreamEligibilityInput` shape): only the final Generate step of an eligible run dispatches through the provider's optional `generateTextStream` (part 1's contract). Eligibility is deliberately conservative — replay, `mode :agentic`/`:decision`, a nonzero repair budget (which also rules out the #273 no-JSON re-ask, gated on `attempt < maxAttempts`), compound/consistency constraints, corrector declarations, and citation enforcement (`grounded_in`, including `verify: 'field_values'` — RED-392's implicit corrector mutates and repair-regenerates regardless of `require_citations`) all disqualify. An ineligible run never fires the hook; no wire change (serve SSE stays deferred to slice 3).
+
+### Changed
+
+- **The CI self-review pipeline runs on Maya** (#361): `:default` now resolves to `maya:glm-5.3-flash` — GLM-5.3-Flash (320B/A18B MoE) through a new RED-393 app provider (`app/providers/maya.ts` on the `openaiCompatible` factory), probed before wiring: native `response_format` json_schema accepted and honored, `reasoning_effort: "high"` produces a live `reasoning_content` channel, `max_tokens: 32000` accepted, 128K context at 4 parallel slots. The Forgejo workflow probes `CAMBIUM_MAYA_BASEURL`/`CAMBIUM_MAYA_API_KEY` secrets and the compile gate now accepts `effort` on `maya:` ids alongside `anthropic:`/`omlx:`. This supersedes the osmos experiment: osmos-evo-1214-s turned out to treat `reasoning_effort` as an advisory prompt hint (minimal/low→50, medium/high→75, rendered as one system-block line), ignored on oversized prompts — at every level the reviewer thought through the declared `max_tokens` ceiling, returned empty content, and burned the run; the `:high`→`:medium`→`:low` dial was a placebo by construction.
+  - The endpoint serves exactly one model, so `:fast` (gaia_solver) and the repair slot ride `maya:glm-5.3-flash` too — the old `omlx:nvidia/nemotron-3-nano-4b` repair id sent every structural-repair dispatch to a dead localhost default the moment `:default` left the omlx built-in, turning the previously-inert alias into a run-killer on any validation failure. `:embedding` stays `omlx:bge-small-en` (nothing in this workspace references it).
+  - A `CAMBIUM_MAYA_BASEURL` secret set with a trailing `/v1` would double the path on every dispatch — the `openaiCompatible` factory only trims a trailing slash; the `/v1`-strip in `normalizeOmlxBaseUrl` is omlx/embed-only. The provider now strips it itself (`resolveMayaBaseUrl`, #364), matching the workflow probe's `${CAMBIUM_MAYA_BASEURL%/v1}`.
+
+### Fixed
+
+- **`#353` — SSE transport on `omlx` removes the 300s undici wall.** A buffered (non-streaming) completion withholds its response headers until the whole answer exists, and undici kills header waits at 300s — PR #351's CI review died at exactly 300.8s on a 58,088-token analyze prompt, and any prompt over ~33k tokens was guaranteed dead regardless of the 128k window. New `streaming` knob on the `openaiCompatible` factory (default off — vanilla bodies stay byte-identical); the omlx built-in enables it, env-gated (`CAMBIUM_OMLX_STREAMING`, default on, `=0` disables): `generateText` sends `stream: true` and assembles the SSE deltas into the same buffered shape, so downstream consumers see no difference.
+- **`#320`/`#336` — the CI reviewer judges the diff, not stage 1's excerpts; the verdict is capped on clipped input.** Stage 2 of the CI review pipeline now binds `diff` alongside `analysis` and `surfaces` — the recorded failure (#333) approved 8-of-25-files-clean with tests the diff contained; the reviewer was passing on stage 1's ≤5 excerpts. One mechanism carries both fixes: `input_truncated` caps the verdict, and the cap is a floor the model's own reading can escalate — never de-escalate — because the header is authoritative and inference from visible bytes can only go one direction (#355).
+- **`#347` — enum/const allowed values are printed in the schema prompt block.** `schemaPromptBlock` rendered an `enum` field as its bare type, so the model met the allowed values for the first time in an AJV error inside a repair prompt (Amazon Ergo on Bedrock: 11 enum fields, all 8 attempts in one run failing validation, 71 errors across two array-item fields). Enum/const fields now render `one of: …` after the required marker — on scalar fields, type-arrays, and array items.
+- **`#348` — balanced-brace JSON extraction: trailing text no longer kills the parse.** `extractJsonObject` cut from the candidate `{` to the LAST `}` in the text, so a complete object followed by anything holding a brace — a second object, a note with a `}` — failed `JSON.parse` and the runner's ReaskForJson resent the whole prompt (Amazon Ergo on Bedrock: 2 of 8 attempts in one run, ~100k prompt tokens per re-ask, ~18% of the run's cost). The extraction now scans forward with a brace counter that skips string contents and escapes and parses the first balanced object (as Python's `raw_decode` does); the legacy cut-to-last-`}` stays as a fallback.
+
+### Security
+
+- **`undici 8.13.1 → 8.14.1` in the runner** — thirteen advisories published 2026-12-04, all patched in 8.14.1 (verified against the v8.14.1 release notes and each advisory's publication timestamps): TLS certificate-validation bypass via `servername` reused on cross-origin redirects (GHSA-fgj4-8x8v-fqhm, high — the same advisory class 0.15.0 remediated); cache poisoning and cross-user disclosure via a protocol-relative redirect path (GHSA-v75p-g438-v7rr, high); DoS via unhandled exception in `stream()` on request-body errors (GHSA-mf4q-95qj-5v8f, high) and via unhandled exception resuming tuple-array header requests (GHSA-4232-7jh5-4qqf, high); plus nine further advisories across HTTP/2 reconnection DoS, unbounded cache memory from tiny response chunks, cache poisoning via a mismatched Host header, cross-user cache disclosure via Vary on background 304 revalidation, improper certificate validation via `EnvHttpProxyAgent` dropping target TLS options, proxy credential disclosure via a shared ProxyAgent headers object, and quadratic Cache-Control parsing, at moderate-to-low severity. The parser-assertion DoS (GHSA-h5rf-4xrf-76mc) is **not applicable** — its 8.x fix shipped in 8.4.1, below the old pin. **`npm audit` reported clean on 8.13.1 — the npm advisory database had not ingested the batch** (OSV still returns nothing for `undici@8.13.1`); this sweep checked GitHub's advisory list directly, which is why it caught what the toolchain missed. 8.14.1 published 2026-12-04 — clears the 7-day age window.
+- **`semver 7.8.5 → 7.8.6` via an exact `overrides` pin** (CVE-2026-137201 / GHSA-rfgr-cjwv-66j6, moderate): ReDoS in range parsing. The vulnerable 7.8.5 came in through `node-abi@3.94.0` (optional, the prebuild ABI map) whose floating `^7.3.5` resolved into the affected range — exactly the transitive case the dependency policy pins with `overrides`. Patched release published 2026-11-02; the override alone did not re-resolve the optional subtree (`npm update semver` was needed) — noted for the runbook.
+- **`cambium-client` (Python): `httpx ≤ 0.29.0` is affected by CVE-2026-142228 (GHSA-f8mw-528c-5fc8, high)** — unbounded response decompression lets a malicious server stack `Content-Encoding` layers and exhaust client memory. **No patched release existed on PyPI at this writing** — the fix (encode/httpx#3889) is merged on master but unpublished — so there is nothing to pin; `pyproject.toml`'s upstream range (`>=0.27.2,<1.0`) admits the patched version the moment it publishes. Documented rather than papered over.
+
+### Upgrade from 0.15.0
+
+Nothing in the DSL, the IR, or the serve wire.
+
+- **`omlx` `generateText` now streams by default.** The omlx built-in enables the SSE transport
+  (`CAMBIUM_OMLX_STREAMING=0` disables it). Servers that answer buffered JSON keep working — the
+  consumer sniffs the first chunk and accepts both shapes — so most omlx setups need no change; only
+  a proxy that mishandles `stream: true` would, and that is what the env var is for.
+- **Streaming is new-but-inert.** A runner consumer that never passes `streamDeltas` gets
+  byte-identical behavior to 0.15.0; a provider without `generateTextStream` keeps type-checking and
+  dispatches batch. Nothing fires the hook unless a consumer opts in and the eligibility rule holds.
+- **The compile effort gate accepts `maya:` ids.** One more prefix alongside `anthropic:`/`omlx:`
+  (#361); the refusal message text updated to match. In-tree app providers are a workspace escape
+  hatch, not a framework change — out-of-tree installs see only the compiler message.
+
 ## [0.15.0] — 2026-12-07 — The Witness
 
 A number in an output was indistinguishable from a number the run earned. An agentic gen dispatched its tools and wrote its prose, and nothing ever compared the finished output against the evidence the run itself collected. `grounded_in_tools` closes that gap: it harvests every number the run's successful tool dispatches returned, verifies each numeric leaf in the output against that corpus, and gives the model one repair attempt to fix what is off. Because a structured tool result supports exact comparison in a way freeform prose never can, an unhealed value fails the run instead of leaving a trace row. The narrowness — numeric leaves only, a required `fields:` allowlist, only structured results contributing a corpus — is documented rather than papered over, and `meta.skipped` names the tools that cannot ground at all.

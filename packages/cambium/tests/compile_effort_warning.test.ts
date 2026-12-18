@@ -62,9 +62,16 @@ describe('#301 effort warning on mixed fallback chains', () => {
     expect(warns[0]).toContain("applies to 'anthropic:claude-opus-4-7'");
   });
 
-  it('is silent when every leg honors effort (anthropic + omlx mix)', () => {
-    const r = compile(GEN('"anthropic:claude-opus-4-7", "omlx:glm-5.3-flash"', ':high'));
+  it('is silent when every leg honors effort (anthropic + omlx + maya mix)', () => {
+    const r = compile(GEN('"anthropic:claude-opus-4-7", "maya:glm-5.3-flash", "omlx:glm-5.3-flash"', ':high'));
     expect(r.status).toBe(0);
+    expect(r.stderr).not.toContain('effort:');
+  });
+
+  it('accepts effort on a maya: id (#361 — app provider on the openaiCompatible factory)', () => {
+    const r = compile(GEN('"maya:glm-5.3-flash"', ':high'));
+    expect(r.status).toBe(0);
+    expect(JSON.parse(r.stdout).model.id).toBe('maya:glm-5.3-flash');
     expect(r.stderr).not.toContain('effort:');
   });
 
@@ -77,6 +84,6 @@ describe('#301 effort warning on mixed fallback chains', () => {
   it('still refuses when no leg honors effort (primary is the mistake)', () => {
     const r = compile(GEN('"ollama:qwen"', ':high'));
     expect(r.status).not.toBe(0);
-    expect(r.stderr).toContain('can only be used with an Anthropic or omlx model');
+    expect(r.stderr).toContain('can only be used with an Anthropic, omlx, or maya model');
   });
 });

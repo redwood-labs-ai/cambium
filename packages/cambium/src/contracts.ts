@@ -339,7 +339,10 @@ export const CambiumDiffAnalysis = Type.Object(
       { description: 'Rough sizing — informs reviewer depth. Trivial: typo/whitespace. Small: ≤50 lines, one surface. Medium: multiple files, one subsystem. Large: multi-subsystem or DSL/IR change.' },
     ),
     files_changed: Type.Number({
-      description: 'Count of files touched in the diff.',
+      description: 'Count of files touched in the diff. The CI job states the authoritative number in the "Review input metadata" header — copy it rather than counting hunks, so a file lost to truncation shows up as a disagreement instead of a confident undercount (#320).',
+    }),
+    input_truncated: Type.Boolean({
+      description: 'True when the CI job clipped the diff body at its byte cap, so whole files are missing from the input. Read from the "Review input metadata" header, never inferred. Stage 2 uses this to cap its verdict: a reviewer that cannot tell its input was clipped will approve the part it was shown (#320/#336).',
     }),
     key_excerpts: Type.Array(
       Type.Object(

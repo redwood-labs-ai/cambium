@@ -7,12 +7,12 @@
       "source": "packages/cambium/app/gens/analyst.cmb.rb"
     },
     "model": {
-      "id": "omlx:glm-5.3-flash",
+      "id": "maya:glm-5.3-flash",
       "temperature": 0.2,
       "max_tokens": 1200
     },
     "repairModel": {
-      "id": "omlx:nvidia/nemotron-3-nano-4b",
+      "id": "maya:glm-5.3-flash",
       "max_tokens": 16000,
       "temperature": 0
     },
