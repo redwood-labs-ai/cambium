@@ -153,7 +153,7 @@ See `docs/GenDSL Docs/N - App Mode vs Engine Mode (RED-220).md` for the full hos
 Cambium reviews Cambium PRs with its own two-stage pipeline
 (`packages/cambium/app/pipelines/cambium_ci_review.pipeline.rb`):
 Stage 1 (`CambiumDiffAnalyzer`) classifies the diff; Stage 2
-(`CambiumPrReviewer`) reasons from the structured analysis and posts a
+(`CambiumPrReviewer`) judges the analysis AND the diff itself and posts a
 typed verdict as a PR comment. It runs on every PR via
 `.forgejo/workflows/ci-review.yml`.
 
@@ -169,6 +169,10 @@ node scripts/ci-review-input.mjs /tmp/pr.diff \
 node cli/cambium.mjs run \
   packages/cambium/app/pipelines/cambium_ci_review.pipeline.rb \
   --method review --arg /tmp/pipeline-input.json --out /tmp/review.json
+# Deterministic verdict ceiling (#320/#336): when the diff body was
+# clipped at the byte cap, `approve` is unavailable — the workflow runs
+# the same call after the pipeline.
+node scripts/apply-verdict-ceiling.mjs /tmp/review.json /tmp/pr.diff
 ```
 
 Without `CAMBIUM_OMLX_BASEURL` set, pass `--mock` to the `cambium run`

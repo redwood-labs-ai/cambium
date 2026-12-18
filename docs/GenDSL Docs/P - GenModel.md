@@ -52,16 +52,18 @@ effort "high"
 - **Values (closed):** `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. Any other value
   is a compile error.
 - **Provider gate (#317):** `effort` is a compile error unless the primary `model` id
-  carries the `anthropic:` or `omlx:` prefix. On Anthropic effort-models it is the
-  Messages-API steering control; on `omlx:` (OpenAI-compatible) it is forwarded as
-  `reasoning_effort` on the wire, with `xhigh`/`max` clamped to the wire ceiling `high`.
+  carries the `anthropic:`, `omlx:`, or `maya:` prefix. On Anthropic effort-models it is the
+  Messages-API steering control; on `omlx:` and `maya:` (both OpenAI-compatible) it is forwarded as
+  `reasoning_effort` on the wire, with `xhigh`/`max` clamped to the wire ceiling `high`. `maya:` is an
+  app provider built on the `openaiCompatible` factory (#361 — `app/providers/maya.ts`), so it honors
+  the control exactly as `omlx:` does; the endpoint was probed before wiring.
   Any other provider refuses — there the value could never apply, so it's a pure
   mistake and the check gives a local pointer at compile time instead of a provider 400
   at run time.
 - **Mixed fallback chains warn (#301):** a fallback leg that can't honor `effort` is
   legal (RED-421 degrades are deliberate), so the compiler warns on stderr naming the
   specific leg — `effort: 'max' applies to '<primary>' but not to fallback[0] '<id>'` —
-  instead of erroring. `anthropic:` and `omlx:` legs are silent; the IR JSON on stdout
+  instead of erroring. `anthropic:`, `omlx:`, and `maya:` legs are silent; the IR JSON on stdout
   stays clean. The warning lives in `compile.rb` rather than `cli/lint.mjs` because only
   the compiler sees alias-resolved fallback ids.
 - **Wire behavior:** on an effort-model the runner sends `output_config: { effort: … }`

@@ -58,6 +58,12 @@
             "from": {
               "input": "surfaces"
             }
+          },
+          {
+            "param": "diff",
+            "from": {
+              "input": "diff"
+            }
           }
         ]
       }

@@ -1,6 +1,6 @@
 {
   "name": "@redwood-labs/cambium",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "description": "Rails for generation engineering — CLI for building reliable LLM programs with Cambium's Ruby DSL.",
   "license": "MIT",
   "author": {
@@ -58,7 +58,7 @@
     "audit:paths": "node scripts/check-test-paths.mjs"
   },
   "dependencies": {
-    "@redwood-labs/cambium-runner": "0.15.0",
+    "@redwood-labs/cambium-runner": "0.16.0",
     "dotenv": "17.4.2",
     "smol-toml": "1.9.1",
     "tsx": "4.21.0"
@@ -73,6 +73,7 @@
     "fast-uri": "3.1.9",
     "get-tsconfig": "4.14.1",
     "postcss": "8.5.26",
+    "semver": "7.8.6",
     "tinyexec": "1.3.1",
     "vite": "7.3.8"
   }

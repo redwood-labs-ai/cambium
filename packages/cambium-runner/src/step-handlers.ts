@@ -169,7 +169,12 @@ function appendNonPrimaryContextSections(
 export type TokenUsage = { prompt_tokens: number; completion_tokens: number; total_tokens: number };
 export type GenerateTextResult = { text: string; usage?: TokenUsage };
 
-export type GenerateTextFn = (opts: {
+/** #345: the dispatch-level opts for single-shot text generation, shared by
+ *  the batch and streaming Fns so the two can never drift — #299's lesson
+ *  is that an undeclared or unforwarded field goes silently inert, and one
+ *  shared type makes it structurally impossible for one Fn to accept a
+ *  field the other drops. */
+export type GenerateTextDispatchOpts = {
   model: string;
   system: string;
   prompt: string;
@@ -202,7 +207,26 @@ export type GenerateTextFn = (opts: {
    *  separate cached block; non-cache-aware providers receive a single
    *  concatenated prompt the runner builds upstream. */
   cachedPrefix?: string;
-}) => Promise<GenerateTextResult>;
+};
+
+export type GenerateTextFn = (opts: GenerateTextDispatchOpts) => Promise<GenerateTextResult>;
+
+/** #345 (part 1): the streaming counterpart of `GenerateTextFn` — same
+ *  opts (the shared type, not a copy), same promise contract, plus
+ *  `onDelta`, invoked with each visible content fragment as it dispatches.
+ *  When the promise resolves, the deltas have delivered `text` exactly
+ *  once, in order — see `CambiumProvider.generateTextStream` for the full
+ *  invariant, including the single-emission fallback paths. The dispatcher
+ *  is `makeGenerateTextStream` (runner.ts). #345 part 2 slice 2 wired the
+ *  runner path: `runGen({ streamDeltas })` dispatches the FINAL Generate
+ *  step through this Fn, gated by `isStreamEligibleFinalStep` (static rule —
+ *  repair budget, compound/consistency constraints, corrector decls, or
+ *  citation enforcement disqualify the run). Pipeline steps stay batch;
+ *  the serve SSE wire lands with slice 3. */
+export type GenerateTextStreamFn = (
+  opts: GenerateTextDispatchOpts,
+  onDelta: (delta: string) => void,
+) => Promise<GenerateTextResult>;
 
 /** Only worth splitting the prompt when the shared payload is big enough
  *  to clear the cache floor with margin. Below this size the cache marker
@@ -231,7 +255,16 @@ function extraKeysClause(schema: any): string {
   return '; no extra keys';
 }
 
-export type ExtractJsonFn = (text: string) => any;
+/** #348: optional mutable sink handed to `extractJson` implementations.
+ *  When a complete JSON object parsed but trailing text remained after it,
+ *  the implementation records how many (trimmed) characters were dropped
+ *  here; the handler surfaces it as `json_trailing_dropped_chars` on the
+ *  trace row so a silent drop stays visible to operators. */
+export interface JsonExtractSink {
+  trailingChars?: number;
+}
+
+export type ExtractJsonFn = (text: string, sink?: JsonExtractSink) => any;
 
 // ── Shared prompt assemblers ───────────────────────────────────────────
 //
@@ -618,8 +651,11 @@ export async function handleGenerate(
   const modelUsed: string = (genResult as any).modelUsed ?? ir.model.id;
   let parsed: any = undefined;
   let parseError: string | undefined;
+  // #348: the sink records trailing text dropped after the first complete
+  // object — surfaced on the Generate row's meta so the drop stays visible.
+  const jsonSink: JsonExtractSink = {};
   try {
-    parsed = extractJson(raw);
+    parsed = extractJson(raw, jsonSink);
   } catch (e: any) {
     parseError = e.message;
   }
@@ -653,6 +689,9 @@ export async function handleGenerate(
         // declares none.
         cache_prefix: cachePrefix,
         ...(ceiling ? { output_ceiling: ceiling } : {}),
+        ...(jsonSink.trailingChars !== undefined
+          ? { json_trailing_dropped_chars: jsonSink.trailingChars }
+          : {}),
       },
     },
   };
@@ -1778,8 +1817,11 @@ export async function handleAgenticGenerate(
     finalRaw = msg.content ?? '';
     log(`⟳ Final output received (${finalRaw.length} chars, ${totalToolCalls} tool calls)`);
     if (finalRaw) log(`  ${finalRaw.slice(0, 150)}${finalRaw.length > 150 ? '...' : ''}`);
+    // #348: same trailing-drop sink as handleGenerate — the AgenticFinal
+    // row carries the count when the extractor dropped trailing text.
+    const finalJsonSink: JsonExtractSink = {};
     try {
-      finalParsed = extractJson(finalRaw);
+      finalParsed = extractJson(finalRaw, finalJsonSink);
     } catch (e: any) {
       log(`  ✗ Failed to parse JSON from output: ${e.message ?? e}`);
       // The raw text is otherwise lost on this path (trace keeps only a
@@ -1855,6 +1897,9 @@ export async function handleAgenticGenerate(
         // of 0) has no AgenticTurn before this step to borrow the model from.
         model_used: (response as any).modelUsed ?? ir.model.id,
         ...(finalCeiling ? { output_ceiling: finalCeiling } : {}),
+        ...(finalJsonSink.trailingChars !== undefined
+          ? { json_trailing_dropped_chars: finalJsonSink.trailingChars }
+          : {}),
       },
     });
 

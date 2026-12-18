@@ -39,6 +39,21 @@ export class ProviderHttpError extends Error {
 // `Error` or `TypeError` still hit the deterministic path — DEC-A's fan-out
 // protection is unchanged. Exported from the package root alongside
 // `ProviderHttpError`. Keep minimal: constructor takes only `message`.
+/**
+ * #345: unparseable wire data mid-stream or in a buffered body — a server
+ * contract violation, deliberately an untyped Error so the dispatcher's
+ * fallback classifier (`isTransientProviderError`) treats it as
+ * DETERMINISTIC: retrying another candidate against the same corrupting
+ * server won't help, and the batch path's equivalent corruption surfaces as
+ * an untyped `res.json()` SyntaxError — streaming must not classify the
+ * same corruption differently. Socket-level deaths stay
+ * `ProviderConnectionError` (transient); API-side stream `error` events
+ * stay their own deterministic class (`AnthropicStreamError`). Exported
+ * from the package root alongside `ProviderHttpError` /
+ * `ProviderConnectionError`. Keep minimal: constructor takes only `message`.
+ */
+export class ProviderStreamFormatError extends Error {}
+
 export class ProviderConnectionError extends ProviderHttpError {
   constructor(message: string) {
     super(0, message);
@@ -267,6 +282,43 @@ export interface CambiumProvider {
   generateWithTools(
     opts: GenerateWithToolsOpts,
   ): Promise<GenerateWithToolsResult>;
+  /** #345 (part 1): optional streaming variant of `generateText` — same
+   *  opts, same `Promise<GenerateResult>` contract, plus `onDelta` invoked
+   *  with each visible content fragment as it arrives from upstream.
+   *
+   *  Invariant: when this resolves normally, `onDelta` has delivered
+   *  `result.text` exactly once, in order — across SSE/NDJSON deltas, or as
+   *  a single emission on the fallback paths (a server that ignores
+   *  `stream:`, or the rare reasoning-channel rescue where the answer
+   *  arrives in `reasoning_content`). Reasoning-channel content is never
+   *  emitted as it streams — except in that rescue case, where it *is* the
+   *  answer and matches `result.text`.
+   *
+   *  A mid-stream failure after deltas have flowed rejects with the same
+   *  typed errors as `generateText` (ProviderConnectionError et al.); the
+   *  already-emitted deltas cannot be retracted, so dispatcher-level
+   *  fallback only retries candidates that failed before emitting anything
+   *  (see `makeGenerateTextStream`).
+   *
+   *  Truncation caveat (#359): a normal resolve does NOT universally imply
+   *  a complete answer. The ollama consumer errors on a clean close without
+   *  its `done` line; the anthropic and openai-compatible consumers resolve
+   *  with accumulated content if the stream closes before their terminal
+   *  signal (`message_stop` / `finish_reason` + `[DONE]`). Until part 2's
+   *  serve transport settles wire-level truncation semantics, callers must
+   *  not assume resolve == completeness.
+   *
+   *  Absent = this provider streams nothing; the dispatcher's streaming Fn
+   *  falls back to `generateText` and emits the full text as one delta —
+   *  same result, just not incremental. Unlike `decide` (#275 DEC-006),
+   *  there is no silent-downgrade concern: batch `generateText` is the
+   *  exact semantic, minus the increments. Built-ins: `omlx` and
+   *  `anthropic` (via the factories) and `ollama` implement this; custom
+   *  providers opt in by implementing it. */
+  generateTextStream?(
+    opts: GenerateTextOpts,
+    onDelta: (delta: string) => void,
+  ): Promise<GenerateResult>;
   /** #275 DEC-006: optional. Absent means this provider cannot serve
    *  `mode :decision` gens — `makeDecide` (runner.ts) throws a plain Error
    *  naming the model prefix rather than falling back to `generateText`.

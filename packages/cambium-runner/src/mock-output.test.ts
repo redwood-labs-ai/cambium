@@ -26,6 +26,7 @@ describe('mockOutputText — canned framework schema ids (byte-identical)', () =
       risk_categories: ['new_dsl_primitive'],
       magnitude: 'small',
       files_changed: 2,
+      input_truncated: false,
       key_excerpts: [],
     }));
   });

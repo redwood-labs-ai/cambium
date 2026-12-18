@@ -298,29 +298,31 @@ if defs[:effort]
           "effort: '#{defs[:effort]}' is not valid. Must be one of: low, medium, high, xhigh, max."
   end
   # #317: omlx (OpenAI-compatible) forwards `effort` as `reasoning_effort`
-  # (factories.ts; xhigh/max clamp to high at the wire). Both provider
+  # (factories.ts; xhigh/max clamp to high at the wire). maya (#361) is the
+  # same story — app/providers/maya.ts is built on the openaiCompatible
+  # factory, and the endpoint is probed to honor the value. Both provider
   # families honor the control; anything else still refuses — there the
   # effort value could never apply at all, so it's a pure mistake.
   primary_id = defs[:model]
-  unless primary_id&.start_with?('anthropic:', 'omlx:')
+  unless primary_id&.start_with?('anthropic:', 'omlx:', 'maya:')
     raise Cambium::CompileError,
-          "effort: '#{defs[:effort]}' can only be used with an Anthropic or omlx model " \
-          "(model id prefixes 'anthropic:', 'omlx:'). " \
+          "effort: '#{defs[:effort]}' can only be used with an Anthropic, omlx, or maya model " \
+          "(model id prefixes 'anthropic:', 'omlx:', 'maya:'). " \
           "Got '#{primary_id}' — effort is not a steering control on that provider."
   end
 
   # #301: a mixed fallback chain is legal even when a leg can't honor
   # `effort` (RED-421 exists for exactly that degrade) — but the loss must
-  # be named. anthropic: and omlx: both honor the control (#317); any other
-  # leg runs at that provider's default if the chain falls through to it.
-  # Warn, don't error: refusing would force the operator to drop either the
-  # effort or the fallback, both worse than being told the trade. stderr
+  # be named. anthropic:, omlx:, and maya: all honor the control (#317, #361);
+  # any other leg runs at that provider's default if the chain falls through
+  # to it. Warn, don't error: refusing would force the operator to drop either
+  # the effort or the fallback, both worse than being told the trade. stderr
   # only — the IR JSON goes to stdout and stays clean.
   if defs[:effort] && defs[:model_fallbacks]
     defs[:model_fallbacks].each_with_index do |id, i|
-      next if id.start_with?('anthropic:', 'omlx:')
+      next if id.start_with?('anthropic:', 'omlx:', 'maya:')
       warn "effort: '#{defs[:effort]}' applies to '#{defs[:model]}' but not to fallback[#{i}] '#{id}' " \
-           "— effort is honored on 'anthropic:' and 'omlx:' only. If the chain falls through, " \
+           "— effort is honored on 'anthropic:', 'omlx:', and 'maya:' only. If the chain falls through, " \
            "this gen runs at that provider's default."
     end
   end

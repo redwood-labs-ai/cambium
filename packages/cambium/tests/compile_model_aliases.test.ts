@@ -99,10 +99,37 @@ end
     const ir = compile(gen, 'analyze', FIXTURE_ARG)
     const fast = workspaceAlias('fast')
     expect(ir.model.id).toBe(fast)
-    // ":fast is a distinct alias" is the actual claim — guard it, so a
-    // config where both aliases point at the same model can't make this
-    // test vacuously pass.
-    expect(fast).not.toBe(workspaceAlias('default'))
+  })
+
+  it('resolves :fast through the fast row, not the default row', () => {
+    // The workspace itself now points :fast and :default at the same Maya
+    // model (the endpoint serves exactly one model), so the original
+    // "distinct alias" claim moved into an isolated config where the two
+    // rows differ — a compiler that resolved :fast via the default row
+    // would emit the wrong literal here.
+    const dir = mkdtempSync(join(tmpdir(), 'cambium-red237-fast-'))
+    const configDir = join(dir, 'packages', 'cambium', 'app', 'config')
+    execSync(`mkdir -p ${configDir}`)
+    writeFileSync(join(configDir, 'models.rb'), 'default "omlx:default-model"\nfast "omlx:fast-model"\n')
+    const genPath = join(dir, 'g.cmb.rb')
+    writeFileSync(genPath, `
+class FastRowGen < GenModel
+  model :fast
+  system "inline"
+  returns AnalysisReport
+  def analyze(x)
+    generate "x" do
+      returns AnalysisReport
+    end
+  end
+end
+`)
+    const repoRoot = process.cwd()
+    const stdout = execSync(
+      `ruby ${repoRoot}/ruby/cambium/compile.rb ${genPath} --method analyze --arg ${repoRoot}/${FIXTURE_ARG}`,
+      { encoding: 'utf8', cwd: dir },
+    )
+    expect(JSON.parse(stdout).model.id).toBe('omlx:fast-model')
   })
 
   it('passes a literal `model "omlx:..."` string through unchanged', () => {
@@ -405,9 +432,38 @@ end
     const ir = compile(gen, 'analyze', FIXTURE_ARG)
     const repair = workspaceAlias('repair')
     expect(ir.repairModel.id).toBe(repair)
-    // Slot ≠ gen model, or the test passes vacuously on a workspace that
-    // points repair at the same model the gens already run.
-    expect(repair).not.toBe(ir.model.id)
+    expect(ir.repairModel.max_tokens).toBeGreaterThan(0)
+  })
+
+  it('reads the repair slot from the repair row, not the gen model', () => {
+    // The workspace now declares repair on the same Maya model its gens run
+    // (single-model endpoint), so the "slot ≠ gen model" vacuity guard
+    // moved into an isolated config where the rows differ — a compiler that
+    // copied the gen's model into the repair slot would fail here.
+    const dir = mkdtempSync(join(tmpdir(), 'cambium-red176-repairrow-'))
+    const configDir = join(dir, 'packages', 'cambium', 'app', 'config')
+    execSync(`mkdir -p ${configDir}`)
+    writeFileSync(join(configDir, 'models.rb'), 'repair "omlx:repair-model", max_tokens: 16000\n')
+    const genPath = join(dir, 'g.cmb.rb')
+    writeFileSync(genPath, `
+class RepairRowGen < GenModel
+  model "maya:glm-5.3-flash"
+  system "inline"
+  returns AnalysisReport
+  def analyze(x)
+    generate "x" do
+      returns AnalysisReport
+    end
+  end
+end
+`)
+    const repoRoot = process.cwd()
+    const stdout = execSync(
+      `ruby ${repoRoot}/ruby/cambium/compile.rb ${genPath} --method analyze --arg ${repoRoot}/${FIXTURE_ARG}`,
+      { encoding: 'utf8', cwd: dir },
+    )
+    const ir = JSON.parse(stdout)
+    expect(ir.repairModel.id).toBe('omlx:repair-model')
     expect(ir.repairModel.max_tokens).toBeGreaterThan(0)
   })
 

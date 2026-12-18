@@ -73,7 +73,7 @@ class TestGen < GenModel
 end
 `.trim(),
     expectClass: 'CompileError',
-    expectMessage: "can only be used with an Anthropic or omlx model",
+    expectMessage: "can only be used with an Anthropic, omlx, or maya model",
   },
 
   // ── returns block ─────────────────────────────────────────────────────────

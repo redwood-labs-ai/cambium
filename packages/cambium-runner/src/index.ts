@@ -63,7 +63,17 @@ export { validateProviderBaseUrl } from './providers/base-url-validator.js';
 // failures (no HTTP response); built-in providers use it internally so that
 // ECONNREFUSED / DNS / TLS failures are transient. Custom providers may use it
 // too; plain `Error` / `TypeError` remain deterministic (DEC-A unchanged).
-export { ProviderHttpError, ProviderConnectionError } from './providers/types.js';
+// `ProviderStreamFormatError` (#345) is the shared deterministic
+// wire-corruption signal for the streaming consumers — an untyped Error, so
+// the fallback classifier treats it as deterministic (no fan-out against the
+// same corrupting server). Provider authors implementing `generateTextStream`
+// get `instanceof` access from the root. NOTE: the Anthropic consumer's
+// API-side `AnthropicStreamError` is deliberately NOT root-exported — it is
+// Anthropic wire vocabulary; hosts reach it via the dispatcher wrapper's
+// `cause`, deep-importing `providers/anthropic.js` for `instanceof`. It gets
+// promoted to the root only if part 2's serve transport needs wire-level
+// classification (#357 review S1).
+export { ProviderHttpError, ProviderConnectionError, ProviderStreamFormatError } from './providers/types.js';
 // RED-174: also part of the provider-author contract. A custom provider sets
 // `stopReason` on its results so the runner can tell "the output ceiling
 // truncated this" from "the model emitted bad JSON". `normalizeStopReason`

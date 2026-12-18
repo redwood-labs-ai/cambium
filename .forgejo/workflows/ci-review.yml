@@ -6,12 +6,12 @@
 # reviewing changes to itself.
 #
 # Behavior:
-#   - With CAMBIUM_OMLX_BASEURL secret set + endpoint reachable +
+#   - With CAMBIUM_MAYA_BASEURL secret set + endpoint reachable +
 #     serving the model :default resolves to: real local-LLM review
 #     (recommended). The CI review gens use `model :default`
-#     (= omlx:glm-5.3-flash per app/config/models.rb), so the secret
-#     points the runner at a LAN-local OpenAI-compatible server
-#     (om-a2 / LM Studio on the tailnet).
+#     (= maya:glm-5.3-flash per app/config/models.rb, RED-393 app
+#     provider app/providers/maya.ts), so the secret points the runner
+#     at the Maya endpoint on the tailnet.
 #   - With the secret unset, or the endpoint unreachable: falls back
 #     to --mock mode and posts a warning. The workflow always exits
 #     cleanly on its first run, before any secret is configured.
@@ -131,20 +131,26 @@ jobs:
           # up over a spend ceiling, which is why both numbers were moved
           # together in #333.
           #
-          # Two guesses about #333's failing review job are recorded here and
-          # BOTH were wrong, so neither is repeated: first this comment named a
-          # provider 4xx on context overflow, then a `PipelineBudgetExceeded`.
-          # The job failed at 5m40s, and failed again at 5m38s after the budget
-          # was doubled — so the budget was not it either. The cause is still
-          # unknown and the log was never read (this Forgejo exposes no Actions
-          # log API, and a 6m12s run SUCCEEDED, which rules out any 5-minute
-          # timeout). Read the job log before theorising again.
+          # The failing review jobs of #333 and #351 were finally diagnosed
+          # by reading the runner-side job log and measuring the serving box
+          # (gtr9): the cause was neither context overflow nor the spend
+          # budget — it was WALL CLOCK. A buffered (non-streaming) completion
+          # sends no response headers until the whole answer exists, and
+          # Node's fetch gives up waiting for headers after 300s. Prefill on
+          # this box runs ~110 tok/s, so any prompt over ~33k tokens dies at
+          # 300s no matter how much window the server has: #351's 58,088-token
+          # analyze prompt needed ~528s and failed at 300.8s (#333's two
+          # 5m40s/5m38s failures were almost certainly the same wall).
+          # #353 fixes the transport: the omlx provider streams (SSE headers
+          # in ~0.2s, `:` keep-alives through prefill keep the connection
+          # alive), so this cap is no longer bounded by the 300s wall — only
+          # by wall-clock patience (~9 min of prefill for a PR this size) and
+          # the spend budget above.
           #
           # Re-derive both numbers together; the pipeline file carries the
-          # full derivation.
-          #
-          # Still worth fixing #336 either way — a bigger cap moves the
-          # clipping threshold, it does not remove it.
+          # full derivation. If the serving endpoint ever changes to one
+          # without SSE keep-alives, re-check this cap against a ~33k-token
+          # prefill budget, not just against the window.
           MAX_BYTES: "200000"
         run: |
           BASE_SHA="${{ github.event.pull_request.base.sha }}"
@@ -189,21 +195,21 @@ jobs:
       - name: Run Cambium CI Review pipeline
         env:
           # Local inference: the CI review gens declare `model :default`,
-          # which app/config/models.rb resolves to "omlx:glm-5.3-flash".
-          # (This comment said ornith-1.5-35b for two model changes running —
+          # which app/config/models.rb resolves to "maya:glm-5.3-flash".
+          # (This comment said ornith-1.5-35b, then omlx:glm-5.3-flash —
           # worth reading models.rb as the source of truth, not this line.)
-          # The Forgejo runner reaches om-a2 over Tailscale — set
-          # CAMBIUM_OMLX_BASEURL as a repo secret pointing at the om-a2
-          # endpoint on the tailnet (e.g. `http://<tailnet-ip>:<port>`).
+          # The Forgejo runner reaches Maya over Tailscale — set
+          # CAMBIUM_MAYA_BASEURL as a repo secret pointing at the Maya
+          # endpoint (host root WITHOUT /v1; the runner appends it,
+          # e.g. `http://<tailnet-ip>:8085`).
           # We probe /v1/models before each run; if the endpoint isn't
           # reachable we fall back to --mock with a warning instead of
           # hanging, and if it doesn't serve the :default model we fail
           # fast rather than run into schema validation.
-          CAMBIUM_OMLX_BASEURL: ${{ secrets.CAMBIUM_OMLX_BASEURL }}
-          # Optional bearer token. Harmless if unset and oMLX accepts
-          # anonymous requests; required if oMLX is started with
-          # `--api-key`.
-          CAMBIUM_OMLX_API_KEY: ${{ secrets.CAMBIUM_OMLX_API_KEY }}
+          CAMBIUM_MAYA_BASEURL: ${{ secrets.CAMBIUM_MAYA_BASEURL }}
+          # Optional bearer token. Harmless if unset and Maya accepts
+          # anonymous requests; required when the endpoint expects one.
+          CAMBIUM_MAYA_API_KEY: ${{ secrets.CAMBIUM_MAYA_API_KEY }}
           # Allow a plaintext http:// base URL to a non-localhost host.
           # The runner otherwise refuses to send the bearer token over
           # cleartext. Safe here: the endpoint is a Tailscale IP, so the
@@ -215,21 +221,21 @@ jobs:
           # `-H` flag and its value stay as two separate argv tokens
           # (no word-splitting surprises from string concatenation).
           AUTH_ARGS=()
-          if [ -n "$CAMBIUM_OMLX_API_KEY" ]; then
-            AUTH_ARGS=(-H "Authorization: Bearer $CAMBIUM_OMLX_API_KEY")
+          if [ -n "$CAMBIUM_MAYA_API_KEY" ]; then
+            AUTH_ARGS=(-H "Authorization: Bearer $CAMBIUM_MAYA_API_KEY")
           fi
 
-          # Strip a trailing /v1 the same way the runner's
-          # normalizeOmlxBaseUrl() does — the LM Studio form
-          # (http://<host>:<port>/v1) would otherwise double the path
-          # in the probe ("/v1/v1/models") and fall back to mock.
-          OMLX_BASE="${CAMBIUM_OMLX_BASEURL%/v1}"
-          OMLX_BASE="${OMLX_BASE%/}"
+          # Strip a trailing /v1 the same way maya.ts's baseUrl() does —
+          # the factory appends /v1/chat/completions itself, so a secret
+          # given WITH /v1 would double the path in the probe
+          # ("/v1/v1/models") and fall back to mock.
+          MAYA_BASE="${CAMBIUM_MAYA_BASEURL%/v1}"
+          MAYA_BASE="${MAYA_BASE%/}"
 
-          if [ -z "$CAMBIUM_OMLX_BASEURL" ]; then
+          if [ -z "$CAMBIUM_MAYA_BASEURL" ]; then
             MOCK_FLAG="--mock"
-            echo "::warning::CAMBIUM_OMLX_BASEURL secret not set — running in --mock mode (canned response). Configure the secret in repo settings to enable real reviews."
-          elif curl --max-time 5 -sS -o /dev/null -f "${AUTH_ARGS[@]}" "$OMLX_BASE/v1/models"; then
+            echo "::warning::CAMBIUM_MAYA_BASEURL secret not set — running in --mock mode (canned response). Configure the secret in repo settings to enable real reviews."
+          elif curl --max-time 5 -sS -o /dev/null -f "${AUTH_ARGS[@]}" "$MAYA_BASE/v1/models"; then
             # The model is baked into the IR at compile time by
             # packages/cambium/app/config/models.rb. If the endpoint
             # doesn't serve it, every step dies in schema validation and
@@ -237,17 +243,17 @@ jobs:
             # minutes. models.rb owns the fact.
             MODEL=$(awk '/^default /{print $2; exit}' packages/cambium/app/config/models.rb | tr -d '"')
             echo "::group::Served models"
-            curl --max-time 5 -sS "${AUTH_ARGS[@]}" "$OMLX_BASE/v1/models" | tee /tmp/models.json
+            curl --max-time 5 -sS "${AUTH_ARGS[@]}" "$MAYA_BASE/v1/models" | tee /tmp/models.json
             echo "::endgroup::"
             if ! grep -qF "${MODEL#*:}" /tmp/models.json; then
-              echo "::error::model \"$MODEL\" (from packages/cambium/app/config/models.rb) is not served by $CAMBIUM_OMLX_BASEURL — load it in LM Studio or re-point :default."
+              echo "::error::model \"$MODEL\" (from packages/cambium/app/config/models.rb) is not served by $CAMBIUM_MAYA_BASEURL — load it on Maya or re-point :default."
               exit 1
             fi
             MOCK_FLAG=""
-            echo "Real-LLM mode (oMLX reachable at $CAMBIUM_OMLX_BASEURL, serving $MODEL)"
+            echo "Real-LLM mode (Maya reachable at $CAMBIUM_MAYA_BASEURL, serving $MODEL)"
           else
             MOCK_FLAG="--mock"
-            echo "::warning::oMLX at $CAMBIUM_OMLX_BASEURL not reachable from the runner — running in --mock mode."
+            echo "::warning::Maya at $CAMBIUM_MAYA_BASEURL not reachable from the runner — running in --mock mode."
             # Probe failed — re-run verbose so the workflow log shows
             # the actual cause (DNS / TLS / connection refused). Deliberately
             # WITHOUT AUTH_ARGS: `curl -v` echoes request headers, which would
@@ -258,7 +264,7 @@ jobs:
             # endpoint is reachable and the key is the problem, which is
             # itself the diagnosis.
             echo "::group::Probe diagnostics (curl -v, unauthenticated)"
-            curl --max-time 5 -v "$OMLX_BASE/v1/models" 2>&1 || true
+            curl --max-time 5 -v "$MAYA_BASE/v1/models" 2>&1 || true
             echo "::endgroup::"
           fi
           node cli/cambium.mjs run \
@@ -267,6 +273,16 @@ jobs:
             --arg /tmp/pipeline-input.json \
             --out /tmp/review.json \
             $MOCK_FLAG
+
+      - name: Apply verdict ceiling (#320/#336)
+        # Deterministic floor under the reviewer's prompt rule: when the
+        # diff body was clipped at the byte cap, `approve` is unavailable
+        # — the script downgrades it and adds a concern saying why. The
+        # prompt already instructs the model to do this itself; a prompt
+        # rule is the layer that failed first on #333 (the clipped review
+        # approved outright), and this is the last point before the
+        # verdict becomes a public comment. Runs in mock mode too.
+        run: node scripts/apply-verdict-ceiling.mjs /tmp/review.json /tmp/pr.diff
 
       - name: Post review comment
         # Forgejo's action mirror does not carry actions/github-script

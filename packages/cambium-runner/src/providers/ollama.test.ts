@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { buildOllamaChatRequest, normalizeOllamaChatResponse, toOllamaToolCalls } from './ollama.js';
 import { ollamaProvider } from './builtins.js';
+import { ProviderConnectionError } from './types.js';
 
 describe('buildOllamaChatRequest', () => {
   it('emits a /api/chat-shaped body', () => {
@@ -224,5 +225,128 @@ describe('ollamaProvider HTTP errors', () => {
     expect(err.message).toMatch(/Ollama error: HTTP 401 —/);
     expect(err.message).not.toContain('sk-fakefaketoken12345');
     expect(err.message).toContain('[REDACTED]');
+  });
+});
+
+
+// --- #345 (part 1): the streaming text path --------------------------------
+//
+// Ollama's native /api/generate streams NDJSON — one JSON object per line,
+// not SSE. `generateTextStream` emits each `response` fragment to `onDelta`
+// as it arrives; the final `done: true` line drives stopReason + usage.
+// Invariant under test: joined deltas === result.text on every normal
+// resolution; a stream that closes without its done line is truncated and
+// errors rather than returning a silently-short answer.
+
+describe('ollamaProvider — generateTextStream (#345)', () => {
+  /** Stub fetch whose body is `chunks` streamed as a ReadableStream in 7-byte
+   *  slices (same discipline as factories.test.ts — the consumer must
+   *  reassemble lines). An `Error` entry errors the stream at that point,
+   *  simulating a mid-stream connection death. Records each request. */
+  function stubNdjson(chunks: (string | Error)[]) {
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      calls.push({ url, init });
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const c of chunks) {
+            if (c instanceof Error) {
+              controller.error(c);
+              return;
+            }
+            const bytes = encoder.encode(c);
+            for (let i = 0; i < bytes.length; i += 7) {
+              controller.enqueue(bytes.slice(i, i + 7));
+            }
+          }
+          controller.close();
+        },
+      });
+      return {
+        ok: true,
+        status: 200,
+        body: stream,
+        json: async () => {
+          throw new Error('stub: json() must not be called when a body stream exists');
+        },
+        text: async () => '',
+      } as any;
+    });
+    return calls;
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('emits response fragments as deltas; the done line drives stopReason + usage', async () => {
+    const calls = stubNdjson([
+      '{"response":"Hel"}\n',
+      '{"response":"lo"}\n',
+      '{"done":true,"done_reason":"stop","prompt_eval_count":3,"eval_count":2}\n',
+    ]);
+    const deltas: string[] = [];
+    const res = await ollamaProvider.generateTextStream!(
+      { model: 'qwen3:14b', system: 'sys', prompt: 'usr' },
+      (d) => deltas.push(d),
+    );
+    expect(deltas).toEqual(['Hel', 'lo']);
+    expect(deltas.join('')).toBe(res.text);
+    expect(res.text).toBe('Hello');
+    expect(res.stopReason).toBe('stop');
+    expect(res.usage).toEqual({ prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 });
+    const sent = JSON.parse(calls[0].init.body as string);
+    expect(sent.stream).toBe(true);
+    expect(sent.model).toBe('qwen3:14b');
+    expect(sent.prompt).toBe('sys\n\nusr');
+    expect(sent.options.num_predict).toBe(1200);
+    expect(calls[0].url).toBe('http://localhost:11434/api/generate');
+  });
+
+  it('a clean close without the done line is truncated — errors, never silently short', async () => {
+    stubNdjson(['{"response":"partial"}\n']);
+    const deltas: string[] = [];
+    const err: Error = await ollamaProvider.generateTextStream!(
+      { model: 'm', system: 's', prompt: 'p' },
+      (d) => deltas.push(d),
+    ).catch((e) => e);
+    expect(err.message).toMatch(/truncated/);
+    expect(deltas).toEqual(['partial']); // delivered deltas stay delivered
+  });
+
+  it('an unparseable NDJSON line is a deterministic format error (NOT connection-classified)', async () => {
+    stubNdjson(['not json\n']);
+    const err: Error = await ollamaProvider.generateTextStream!(
+      { model: 'm', system: 's', prompt: 'p' },
+      () => {},
+    ).catch((e) => e);
+    expect(err).not.toBeInstanceOf(ProviderConnectionError);
+    expect(err.message).toMatch(/unparseable NDJSON/);
+  });
+
+  it('mid-stream socket death → ProviderConnectionError (transient)', async () => {
+    stubNdjson(['{"response":"par"}\n', new Error('socket hang up')]);
+    const err: Error = await ollamaProvider.generateTextStream!(
+      { model: 'm', system: 's', prompt: 'p' },
+      () => {},
+    ).catch((e) => e);
+    expect(err).toBeInstanceOf(ProviderConnectionError);
+  });
+
+  it('batch generateText still sends stream:false (byte-stable body)', async () => {
+    let sentBody: any;
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      sentBody = JSON.parse(init.body as string);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ response: 'ok', done_reason: 'stop' }),
+        text: async () => '',
+      } as any;
+    });
+    const res = await ollamaProvider.generateText({ model: 'm', system: 's', prompt: 'p' });
+    expect(res.text).toBe('ok');
+    expect(sentBody.stream).toBe(false);
   });
 });
