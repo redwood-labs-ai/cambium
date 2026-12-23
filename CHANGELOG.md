@@ -11,7 +11,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A pipeline now counts the tool calls that an agentic gen makes.** `meta.tool_calls` on a
   `PipelineStep` and `meta.total_tool_calls` on the `PipelineRun` counted only `ToolCall` steps, but an
   agentic loop records its calls inside its `AgenticTurn` rows. The rollup read 0 for a step that made
-  15 calls. **This also makes `budget tool_calls:` on a pipeline take effect for agentic gens.** The cap
+  15 calls. Only calls that ran a tool count: an exact-duplicate call and a call that the gen's own
+  budget refused are free, as in `budget per_run:`. `AgenticGenerate` carries that number as the new
+  `meta.executed_tool_calls`; `total_tool_calls` is unchanged. **This also makes `budget tool_calls:` on a pipeline take effect for agentic gens.** The cap
   never saw their calls before, so a pipeline that was over its cap and passed can now stop with a
   budget error. Raise the cap if that happens.
 

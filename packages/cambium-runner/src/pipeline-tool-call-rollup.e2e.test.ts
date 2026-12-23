@@ -10,12 +10,14 @@ import { runPipelineFromIr } from './pipeline.js';
 // rollup that counts only `ToolCall` steps reports 0 for it. That hides the
 // calls from the trace and from the pipeline's `budget tool_calls:` cap.
 //
-// The canned provider calls the calculator three times, then answers. The
-// calls are real dispatches through the real agentic loop.
+// The canned provider asks for the operands in CANNED_CALLS, one call per turn,
+// then answers. The calls go through the real agentic loop.
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const COMPILE_RB = resolve(__dirname, '../../..', 'ruby/cambium/compile.rb');
 const CALLS_PER_GEN = 3;
+const DISTINCT = [[0, 1], [1, 1], [2, 1]];
+const WITH_DUPLICATE = [[0, 1], [1, 1], [0, 1], [2, 1]];
 
 const CONTRACTS = `
 export const Doc = { $id: 'Doc', type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false };
@@ -27,7 +29,7 @@ class Prober < GenModel
   model "canned:x"
   mode :agentic
   uses :calculator
-  budget per_run: { max_calls: 10 }
+  budget per_run: { max_calls: MAX_CALLS }
   returns Out
 
   def run(doc)
@@ -47,7 +49,8 @@ version = "0.0.0"
 contracts = ["contracts.ts"]
 `;
 
-const PROVIDER = `
+const providerFor = (calls: number[][]) => `
+const CANNED_CALLS = ${JSON.stringify(calls)};
 const answer = JSON.stringify({ answer: 'done' });
 const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
 export default {
@@ -56,14 +59,14 @@ export default {
   async generateText() { return { text: answer, usage }; },
   async generateWithTools({ messages }) {
     const done = messages.filter((m) => m.role === 'tool').length;
-    if (done >= ${CALLS_PER_GEN}) return { message: { content: answer }, usage };
+    if (done >= CANNED_CALLS.length) return { message: { content: answer }, usage };
     return {
       message: {
         content: null,
         tool_calls: [{
           id: 'c' + done,
           type: 'function',
-          function: { name: 'calculator', arguments: JSON.stringify({ operation: 'sum', operands: [done, 1] }) },
+          function: { name: 'calculator', arguments: JSON.stringify({ operation: 'sum', operands: CANNED_CALLS[done] }) },
         }],
       },
       usage,
@@ -85,12 +88,12 @@ beforeEach(() => {
   for (const dir of ['app/gens', 'app/pipelines', 'app/providers']) mkdirSync(join(ws, dir), { recursive: true });
   writeFileSync(join(ws, 'Genfile.toml'), GENFILE);
   writeFileSync(join(ws, 'contracts.ts'), CONTRACTS);
-  writeFileSync(join(ws, 'app/gens/prober.cmb.rb'), GEN);
-  writeFileSync(join(ws, 'app/providers/canned.ts'), PROVIDER);
 });
 afterEach(() => rmSync(ws, { recursive: true, force: true }));
 
-async function runPipeline(operators: string, budget = '') {
+async function runPipeline(operators: string, { budget = '', calls = DISTINCT, maxCalls = 10 } = {}) {
+  writeFileSync(join(ws, 'app/gens/prober.cmb.rb'), GEN.replace('MAX_CALLS', String(maxCalls)));
+  writeFileSync(join(ws, 'app/providers/canned.ts'), providerFor(calls));
   const file = join(ws, 'app/pipelines/p.pipeline.rb');
   writeFileSync(file, `
 class P < Pipeline
@@ -130,8 +133,25 @@ describe('pipeline tool-call rollup for agentic gens', () => {
   });
 
   it('the pipeline tool_calls cap sees agentic calls', async () => {
-    const { ok, trace } = (await runPipeline(STEP, `budget tool_calls: ${CALLS_PER_GEN - 1}`)) as any;
+    const { ok, trace } = (await runPipeline(STEP, { budget: `budget tool_calls: ${CALLS_PER_GEN - 1}` })) as any;
     expect(ok).toBe(false);
     expect(trace.meta.total_tool_calls).toBe(CALLS_PER_GEN);
+  });
+
+  it('a duplicate call runs no tool, so it does not use up the cap', async () => {
+    const { ok, trace } = (await runPipeline(STEP, {
+      calls: WITH_DUPLICATE,
+      budget: `budget tool_calls: ${CALLS_PER_GEN}`,
+    })) as any;
+    const loop = trace.operators[0].trace.steps.find((s: any) => s.type === 'AgenticGenerate');
+
+    expect(loop.meta.total_tool_calls).toBe(WITH_DUPLICATE.length);
+    expect(trace.meta.total_tool_calls).toBe(CALLS_PER_GEN);
+    expect(ok).toBe(true);
+  });
+
+  it('a call that the gen budget refused does not count', async () => {
+    const { trace } = (await runPipeline(STEP, { maxCalls: CALLS_PER_GEN - 1 })) as any;
+    expect(trace.meta.total_tool_calls).toBe(CALLS_PER_GEN - 1);
   });
 });
