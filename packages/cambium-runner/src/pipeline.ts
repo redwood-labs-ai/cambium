@@ -2038,9 +2038,18 @@ function sumTokensFromTrace(trace: any): number {
   return total;
 }
 
+/** Tool calls that ran in a sub-gen's trace. An agentic loop records its calls
+ *  inside its `AgenticTurn` rows, not as `ToolCall` steps, and carries the
+ *  count on `AgenticGenerate`. Its `total_tool_calls` also has duplicate and
+ *  refused calls, which run no tool, so they must not use up the cap. */
 function countToolCallsFromTrace(trace: any): number {
   if (!trace?.steps) return 0;
-  return trace.steps.filter((s: any) => s?.type === 'ToolCall').length;
+  let total = 0;
+  for (const s of trace.steps) {
+    if (s?.type === 'ToolCall') total += 1;
+    else if (s?.type === 'AgenticGenerate') total += s.meta?.executed_tool_calls ?? 0;
+  }
+  return total;
 }
 
 // ── Utility ───────────────────────────────────────────────────────────

@@ -446,7 +446,7 @@ The pipeline's `budget` block declares a single top-level cap (one for tokens, o
 
 3. **Cooperative cancellation.** When the pipeline cap is exceeded mid-fan-out, in-flight branches let their current tool call complete (tools are transactional); the next sub-gen turn never starts. Each cancelled branch emits a `BranchCancelled` trace entry; partial token/tool-call spend up to cancellation is recorded. No mid-tool aborts.
 
-4. **Tool-call caps** roll up the same way. `budget tool_calls: 200` on the pipeline caps total across all sub-gens.
+4. **Tool-call caps** roll up the same way. `budget tool_calls: 200` on the pipeline caps total across all sub-gens. The calls that an agentic sub-gen makes inside its loop count too, but only calls that ran a tool: an exact-duplicate call and a call that the sub-gen's own budget refused are free (`executed_tool_calls` on `AgenticGenerate`, not `total_tool_calls`). The cap is checked after an operator finishes, so a sub-gen that needs a limit during its loop declares `budget per_run: { max_calls: N }`.
 
 The pipeline budget IS NOT split among sub-gens implicitly. There is no "each step gets 1/N of the cap" logic. The cap is a ceiling, not a quota system. If the author wants per-step ceilings, they declare them on the sub-gens.
 

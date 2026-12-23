@@ -1582,6 +1582,9 @@ export async function handleAgenticGenerate(
   // exact-duplicate signature (fnName + args). See the dispatch site below.
   const seenToolCalls = new Map<string, { tool: string; result: any }>();
   let totalToolCalls = 0;
+  // Calls that ran a tool: no duplicates, no calls the budget refused. The same
+  // calls the run budget charges.
+  let executedToolCalls = 0;
   let finalRaw = '';
   let finalParsed: any = undefined;
   // RED-137: any budget violation during the loop flips this to true, which
@@ -1758,6 +1761,7 @@ export async function handleAgenticGenerate(
             const tcResult = await handleToolCall(fnName, fnArgs.operation ?? fnName, fnArgs, toolRegistry, toolsAllowed, env);
             toolResult = tcResult.output;
             toolResults.push(tcResult);
+            executedToolCalls++;
             const preview = JSON.stringify(toolResult).slice(0, 120);
             log(`  ← ${preview}${preview.length >= 120 ? '...' : ''}`);
             // Inside the try, after the push: only a call that actually
@@ -1779,7 +1783,10 @@ export async function handleAgenticGenerate(
             // charged, so a deterministically failing tool cannot be retried
             // for free.
             if (e.budgetViolation) budgetExhausted = true;
-            else env.budget?.addToolCall(fnName);
+            else {
+              env.budget?.addToolCall(fnName);
+              executedToolCalls++;
+            }
           }
         }
 
@@ -1914,7 +1921,11 @@ export async function handleAgenticGenerate(
       id: step.id,
       ms: Date.now() - started,
       ok: finalParsed !== undefined,
-      meta: { total_turns: traceSteps.length, total_tool_calls: totalToolCalls },
+      meta: {
+        total_turns: traceSteps.length,
+        total_tool_calls: totalToolCalls,
+        executed_tool_calls: executedToolCalls,
+      },
     },
     traceSteps,
   };
